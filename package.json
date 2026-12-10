@@ -55,7 +55,9 @@
   "files": [
     "dist",
     "bin",
-    "skills"
+    "skills",
+    "docs/brand/lightning-logo-dark.svg",
+    "docs/brand/lightning-logo-light.svg"
   ],
   "scripts": {
     "build": "tsdown",

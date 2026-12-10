@@ -93,6 +93,7 @@ function showFile(key) {
     const status = document.createElement('em');
     status.className = test.state;
     status.textContent = outcomes[test.state][0];
+    status.setAttribute('role', 'img');
     status.setAttribute('aria-label', outcomes[test.state][1]);
     row.append(status, test.name);
     results.append(row);
