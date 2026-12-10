@@ -186,6 +186,7 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   t.after(() => browser.close());
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
+  await page.emulateMedia({ reducedMotion: "reduce" });
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(ui.href);
@@ -199,29 +200,52 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   const state = await api("state", { headers });
   assert.equal((await api("state", { headers: { ...headers, "If-None-Match": state.headers.get("etag") } })).status, 304);
 
-  const style = page.getByLabel("Style", { exact: true });
-  const mode = page.getByLabel("Mode", { exact: true });
-  const palette = page.getByLabel("Palette", { exact: true });
+  const style = page.getByRole("button", { name: / Style$/ });
+  const mode = page.getByRole("button", { name: / Mode$/ });
+  const palette = page.getByRole("button", { name: / Palette$/ });
+  const status = page.getByRole("button", { name: /Filter by status/ });
+  const listbox = page.getByRole("listbox");
+  async function choose(trigger, label) {
+    await trigger.click();
+    await listbox.getByRole("option", { name: label, exact: true }).click();
+    await listbox.waitFor({ state: "hidden" });
+  }
+  await choose(status, "Failed");
+  await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).count(), 0);
+  await choose(status, "All states");
   for (const name of ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"]) {
-    await style.selectOption(name);
+    await choose(style, name);
     await page.locator(`html[data-zx-style="${name}"]`).waitFor({ state: "attached" });
     assert.ok(await page.locator("html").evaluate((html) => getComputedStyle(html).getPropertyValue("--zx-surface").trim()));
     const radius = await page.locator(".workspace").evaluate((workspace) => parseFloat(getComputedStyle(workspace).borderTopLeftRadius));
     assert.ok(radius <= 32, `${name} panel must use a container radius, not the button radius`);
   }
-  await mode.selectOption("dark");
+  await mode.press("Space");
+  await listbox.waitFor();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await listbox.waitFor({ state: "hidden" });
   await page.locator('html[data-zx-color-mode="dark"]').waitFor({ state: "attached" });
-  for (const name of Object.keys(themePresets)) {
-    await palette.selectOption(name);
+  for (const { name, primary } of Object.values(themePresets)) {
+    await choose(palette, name);
     await page.waitForFunction((primary) =>
-      document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, themePresets[name].primary.toLowerCase());
+      document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, primary.toLowerCase());
   }
-  await palette.selectOption("zixiaoDark");
+  await choose(palette, "紫霄 · 优化深色");
   await page.waitForFunction((primary) =>
     document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, zixiaoDarkColors.primary);
+  await palette.press("Space");
+  await listbox.waitFor();
+  const popup = page.locator(".zx-options-popover").filter({ has: listbox });
+  assert.equal(await popup.getAttribute("data-zx-style"), "brutalist");
+  assert.equal(await popup.getAttribute("data-zx-color-mode"), "dark");
+  assert.equal(await popup.evaluate((element) => getComputedStyle(element).getPropertyValue("--zx-accent")), zixiaoDarkColors.primary);
+  await page.keyboard.press("Escape");
+  await palette.and(page.locator(":focus")).waitFor();
   await page.reload();
-  assert.equal(await style.inputValue(), "brutalist");
-  assert.equal(await palette.inputValue(), "zixiaoDark");
+  assert.equal(await style.innerText(), "brutalist");
+  assert.equal(await palette.innerText(), "紫霄 · 优化深色");
   await page.getByRole("button", { name: "Rerun failed" }).click();
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 2);
   await writeFile(path.join(dir, "leaf.ts"), "export const value = 2;");

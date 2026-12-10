@@ -51,7 +51,12 @@ export default defineConfig([
     minify: true,
     deps: {
       alwaysBundle: [/.+/],
-      onlyBundle: ["react", "react-dom", "scheduler", "@zixiao-labs/ui-kits-react", "@material/material-color-utilities", "@vgpu/core", "@vgpu/wgsl", "vgpu"],
+      onlyBundle: [
+        "react", "react-dom", "scheduler",
+        "@zixiao-labs/ui-kits-react", "@material/material-color-utilities", "@gravity-ui/icons",
+        "react-aria-components", "react-aria", "react-stately", "@internationalized/string", "clsx", "use-sync-external-store",
+        "@vgpu/core", "@vgpu/wgsl", "vgpu",
+      ],
     },
     define: { "process.env.NODE_ENV": '"production"' },
     plugins: [license({ output: { file: "NOTICE.md" } })],

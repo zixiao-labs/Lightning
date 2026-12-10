@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Button } from "@zixiao-labs/ui-kits-react";
+import { Badge, Button, Select, type SelectProps } from "@zixiao-labs/ui-kits-react";
 import { createTheme, themePresets, zixiaoDarkColors } from "@zixiao-labs/ui-kits-react/theme";
 import type { FileView, WatchView } from "./protocol.ts";
 
@@ -16,6 +16,25 @@ const labels = { all: "All states", fail: "Failed", pass: "Passed", skip: "Skipp
 const symbol = { fail: "×", pass: "✓", skip: "–", todo: "○", queued: "·" };
 const authorization = `Bearer ${location.hash.slice(1)}`;
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
+
+function ChoiceSelect<T extends string>({
+  choices, value, onChange, labelFor = String, ...labels
+}: Pick<SelectProps, "label" | "aria-label"> & {
+  choices: readonly T[];
+  value: NoInfer<T>;
+  onChange(value: NoInfer<T>): void;
+  labelFor?(value: NoInfer<T>): string;
+}) {
+  return <Select
+    {...labels}
+    items={choices.map((id) => ({ id, label: labelFor(id) }))}
+    value={value}
+    onChange={(id) => {
+      const choice = choices.find((item) => item === id);
+      if (choice !== undefined) onChange(choice);
+    }}
+  />;
+}
 
 function usePreference<T extends string>(name: string, choices: readonly T[]) {
   const key = `lightning-ui-${name}`;
@@ -186,16 +205,10 @@ function App() {
         <div><strong>Lightning</strong><span>TEST UI</span></div>
       </div>
       <div className="appearance">
-        <label>Style<select aria-label="Style" value={style} onChange={(e) => setStyle(e.target.value as typeof style)}>
-          {styles.map((item) => <option key={item}>{item}</option>)}
-        </select></label>
-        <label>Palette<select aria-label="Palette" value={preset} onChange={(e) => setPreset(e.target.value as typeof preset)}>
-          <option value="native">Style default</option>
-          {Object.entries(palettes).map(([id, { name }]) => <option key={id} value={id}>{name}</option>)}
-        </select></label>
-        <label>Mode<select aria-label="Mode" value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}>
-          {modes.map((item) => <option key={item}>{item}</option>)}
-        </select></label>
+        <ChoiceSelect label="Style" choices={styles} value={style} onChange={setStyle} />
+        <ChoiceSelect label="Palette" choices={presets} value={preset} onChange={setPreset}
+          labelFor={(id) => id === "native" ? "Style default" : palettes[id].name} />
+        <ChoiceSelect label="Mode" choices={modes} value={mode} onChange={setMode} />
       </div>
     </header>
     <main>
@@ -233,9 +246,8 @@ function App() {
           <div className="explorer-header"><h2 id="explorer-heading">Files</h2><Badge>{files.length}</Badge></div>
           <div className="filters">
             <input type="search" aria-label="Filter files or tests" placeholder="Filter files or tests…" value={query} onChange={(e) => setQuery(e.target.value)} />
-            <select aria-label="Filter by status" value={status} onChange={(e) => setStatus(e.target.value as typeof status)}>
-              {statuses.map((item) => <option key={item} value={item}>{labels[item]}</option>)}
-            </select>
+            <ChoiceSelect aria-label="Filter by status" choices={statuses} value={status} onChange={setStatus}
+              labelFor={(id) => labels[id]} />
           </div>
           <ul className="files">
             {files.map((item) => <li key={fileKey(item)}>
