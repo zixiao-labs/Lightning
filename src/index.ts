@@ -58,11 +58,14 @@ export type {
   Suite,
   Test,
   TestResult,
+  TestAttempt,
   FileResult,
+  BrowserOptions,
+  BrowserInstanceOptions,
 } from "./types.ts";
 export type {
   Matchers,
   ExpectStatic,
   AsymmetricMatcherInterface,
 } from "./expect/index.ts";
-export type { MockInstance, MockContext, MockResult } from "./mock/index.ts";
+export type { MockInstance, MockContext, MockResult, SystemTime, WaitOptions } from "./mock/index.ts";

@@ -36,6 +36,47 @@ async function cli(dir, flags = [], command = "run") {
 const config = (options) => `export default ${JSON.stringify(options)};`;
 const simple = 'import {test,expect} from "vitest"; test("works",()=>expect(2).toBe(2));';
 
+test("last-failed is scoped to known failures, preserves another file's history, and clears a fixed spec", { timeout: 60000 }, async (t) => {
+  const fail = 'import {test} from "vitest"; test("broken",()=>{throw new Error("broken")});';
+  const dir = await fixture(t, { "a.test.ts": fail, "b.test.ts": fail, "unrelated.test.ts": simple });
+  const report = async (...flags) => {
+    const result = await cli(dir, ["--reporter", "json", ...flags]);
+    assert.equal(result.stderr, "");
+    return JSON.parse(result.stdout).files.map(({ filepath }) => path.basename(filepath));
+  };
+  assert.deepEqual(await report("--last-failed"), []);
+  assert.deepEqual(await report(), ["a.test.ts", "b.test.ts", "unrelated.test.ts"]);
+  assert.deepEqual(await report("--last-failed"), ["a.test.ts", "b.test.ts"]);
+  await writeFile(path.join(dir, "a.test.ts"), simple);
+  assert.deepEqual(await report("--last-failed", "a.test.ts"), ["a.test.ts"]);
+  assert.deepEqual(await report("--last-failed"), ["b.test.ts"]);
+});
+
+test("retry and repeat attempts retain their independent errors and indexes", { timeout: 15000 }, async (t) => {
+  const dir = await fixture(t, { "attempts.test.ts": `
+    import {test} from "vitest";
+    let calls = 0;
+    test("flaky in each repeat", { retry: 1, repeats: 2 }, () => {
+      if (calls++ % 2 === 0) throw new Error("transient");
+    });
+  ` });
+  const result = await cli(dir, ["--reporter", "json"]);
+  assert.equal(result.code, 0, result.stderr);
+  const attempts = JSON.parse(result.stdout).files[0].results.flatMap((test) =>
+    test.attempts.map(({ state, retryIndex, repeatIndex, error }) => [state, retryIndex, repeatIndex, error?.message]));
+  assert.deepEqual(attempts, [
+    ["fail", 0, 0, "transient"], ["pass", 1, 0, undefined],
+    ["fail", 0, 1, "transient"], ["pass", 1, 1, undefined],
+  ]);
+});
+
+test("live Test UI requires watch mode", async (t) => {
+  const dir = await fixture(t, { "runtime.test.ts": simple });
+  const result = await cli(dir, ["--ui", "--no-open"]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Test UI requires watch mode/);
+});
+
 test("declaration tests never execute even with broad include and no exclusions", { timeout: 60000 }, async (t) => {
   const dir = await fixture(t, {
     "lightning.config.mjs": config({ test: { include: ["*.ts"], exclude: [], typecheck: { enabled: true } } }),

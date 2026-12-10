@@ -12,7 +12,7 @@ import { cac } from "cac";
 import c from "tinyrainbow";
 import { runTests, runBenchmarkTests } from "./node/orchestrator.ts";
 import { watchTests } from "./node/watch.ts";
-import type { ConfigOverrides } from "./config/resolve.ts";
+import { resolveWorkspace, type ConfigOverrides } from "./config/resolve.ts";
 import type {
   BrowserName,
   CoverageProvider,
@@ -57,6 +57,9 @@ interface CliFlags {
   coverageReportsDirectory?: string;
   shard?: string;
   watch?: boolean;
+  ui?: boolean;
+  open?: boolean;
+  lastFailed?: boolean;
   clearScreen?: boolean;
   typecheck?: boolean;
   tsconfig?: string;
@@ -99,13 +102,16 @@ function parseShard(value: string | undefined): ConfigOverrides["shard"] {
   return { index, count };
 }
 
-function toOverrides(flags: CliFlags, includeRunOnly = true): ConfigOverrides {
+function toOverrides(flags: CliFlags): ConfigOverrides {
   const o: ConfigOverrides = {};
   if (flags.root !== undefined) o.root = flags.root;
   if (flags.config !== undefined) o.config = flags.config;
   if (flags.testNamePattern !== undefined)
     o.testNamePattern = flags.testNamePattern;
   if (flags.globals !== undefined) o.globals = flags.globals;
+  if (flags.ui !== undefined) o.ui = flags.ui;
+  if (flags.open !== undefined) o.open = flags.open;
+  if (flags.lastFailed !== undefined) o.lastFailed = flags.lastFailed;
   if (flags.reporter !== undefined) o.reporter = flags.reporter;
   if (flags.typecheck !== undefined) o.typecheck = flags.typecheck;
   if (flags.tsconfig !== undefined) o.tsconfig = flags.tsconfig;
@@ -131,30 +137,34 @@ function toOverrides(flags: CliFlags, includeRunOnly = true): ConfigOverrides {
   const testTimeout = toNumber(flags.testTimeout, "--test-timeout");
   if (testTimeout !== undefined) o.testTimeout = testTimeout;
   if (flags.update !== undefined) o.update = flags.update;
-  if (includeRunOnly) {
-    if (flags.browser !== undefined) o.browser = flags.browser;
-    const browserName = toStringArray(flags.browserName) as BrowserName[] | undefined;
-    if (browserName !== undefined) o.browserName = browserName;
-    if (flags.headed !== undefined) o.headed = flags.headed;
-    if (flags.coverage !== undefined) o.coverage = flags.coverage;
-    if (flags.coverageProvider !== undefined) o.coverageProvider = flags.coverageProvider;
-    const coverageReporter = toStringArray(flags.coverageReporter) as CoverageReporter[] | undefined;
-    if (coverageReporter !== undefined) o.coverageReporter = coverageReporter;
-    if (flags.coverageReportsDirectory !== undefined)
-      o.coverageReportsDirectory = flags.coverageReportsDirectory;
-    const shard = parseShard(flags.shard);
-    if (shard) o.shard = shard;
-  }
+  if (flags.browser !== undefined) o.browser = flags.browser;
+  const browserName = toStringArray(flags.browserName) as BrowserName[] | undefined;
+  if (browserName !== undefined) o.browserName = browserName;
+  if (flags.headed !== undefined) o.headed = flags.headed;
+  if (flags.coverage !== undefined) o.coverage = flags.coverage;
+  if (flags.coverageProvider !== undefined) o.coverageProvider = flags.coverageProvider;
+  const coverageReporter = toStringArray(flags.coverageReporter) as CoverageReporter[] | undefined;
+  if (coverageReporter !== undefined) o.coverageReporter = coverageReporter;
+  if (flags.coverageReportsDirectory !== undefined)
+    o.coverageReportsDirectory = flags.coverageReportsDirectory;
+  const shard = parseShard(flags.shard);
+  if (shard) o.shard = shard;
   return o;
 }
 
-function toWatchOverrides(flags: CliFlags): ConfigOverrides {
-  return toOverrides(flags);
-}
-
-async function run(filters: string[], flags: CliFlags, benchmark = false): Promise<void> {
+async function run(filters: string[], flags: CliFlags, mode: "auto" | "run" | "watch" | "bench"): Promise<void> {
   try {
-    const { summary } = await (benchmark ? runBenchmarkTests : runTests)(toOverrides(flags), filters);
+    const overrides = toOverrides(flags);
+    const workspace = mode === "bench" ? undefined : await resolveWorkspace(overrides);
+    if (workspace && (mode === "watch" || (mode === "auto" && (flags.watch
+      ?? (workspace.rootConfig.ui || Boolean(!flags.lastFailed && process.stdin.isTTY && !process.env.CI)))))) {
+      if (flags.lastFailed) throw new Error("--last-failed is run-only; use the failed-files action in watch mode.");
+      await watchTests({ workspace, fileFilters: filters, clearScreen: flags.clearScreen ?? true });
+      return;
+    }
+    const { summary } = await (mode === "bench"
+      ? runBenchmarkTests(overrides, filters)
+      : runTests(overrides, filters, workspace));
     process.exitCode =
       summary.failedFiles > 0 || summary.failedTests > 0 ? 1 : 0;
   } catch (err) {
@@ -164,34 +174,6 @@ async function run(filters: string[], flags: CliFlags, benchmark = false): Promi
     );
     process.exitCode = 1;
   }
-}
-
-async function watch(filters: string[], flags: CliFlags): Promise<void> {
-  try {
-    await watchTests({
-      overrides: toWatchOverrides(flags),
-      fileFilters: filters,
-      // cac defaults clearScreen to true and sets it false on --no-clearScreen.
-      // The spread keeps the key off entirely when somehow unset (exactOptional).
-      ...(flags.clearScreen !== undefined ? { clearScreen: flags.clearScreen } : {}),
-    });
-  } catch (err) {
-    console.error(
-      c.red("⚡️ lightning watch crashed:"),
-      err instanceof Error ? err.stack : err,
-    );
-    process.exitCode = 1;
-  }
-}
-
-/**
- * Bare `lightning` watches in an interactive terminal but runs once in CI /
- * non-TTY (mirrors bare `vitest`). `--watch` / `--no-watch` overrides the
- * heuristic.
- */
-function shouldWatch(flags: CliFlags): boolean {
-  if (flags.watch !== undefined) return flags.watch;
-  return Boolean(process.stdin.isTTY);
 }
 
 const cli = cac("lightning");
@@ -228,6 +210,7 @@ function withBaseFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
 function withRunOnlyFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return cmd
     .option("--browser", "Run tests in a real browser (Playwright)")
+    .option("--last-failed", "Run only files that failed in their most recent one-shot run")
     .option("--browser-name <name>", "Browser(s) to run in: chromium, firefox, webkit (comma-separated)")
     .option("--headed", "Launch browsers with a visible window")
     .option("--coverage", "Enable coverage collection")
@@ -240,6 +223,8 @@ function withRunOnlyFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
 function withWatchFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return cmd
     .option("-w, --watch", "Rerun tests on file change (default in a TTY; use --no-watch to disable)")
+    .option("--ui", "Start the live Test UI (requires watch mode)")
+    .option("--open", "Open the Test UI in the default browser; use --no-open to print the URL only")
     .option("--no-clearScreen", "Keep the terminal scrollback between reruns") as T;
 }
 
@@ -248,31 +233,25 @@ function withFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return withWatchFlags(withRunOnlyFlags(withBaseFlags(cmd)));
 }
 
-function withWatchCommandFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
-  return withFlags(cmd);
-}
-
 withFlags(cli.command("run [...filters]", "Run tests once and exit")).action(
-  (filters: string[], flags: CliFlags) => run(filters, flags),
+  (filters: string[], flags: CliFlags) => run(filters, flags, "run"),
 );
 
-withWatchCommandFlags(
+withFlags(
   cli.command("watch [...filters]", "Rerun affected tests on file change"),
-).action((filters: string[], flags: CliFlags) => watch(filters, flags));
+).action((filters: string[], flags: CliFlags) => run(filters, flags, "watch"));
 
 withBaseFlags(cli.command("bench [...filters]", "Run Tinybench benchmarks once"))
   .option("--shard <shard>", "Run a CI shard, e.g. 1/4")
   .option("--baseline <path>", "Write a benchmark JSON baseline")
   .option("--compare <path>", "Compare against a benchmark JSON baseline")
   .option("--regression-threshold <percent>", "Maximum allowed throughput loss (default 10)")
-  .action((filters: string[], flags: CliFlags) => run(filters, flags, true));
+  .action((filters: string[], flags: CliFlags) => run(filters, flags, "bench"));
 
 // Bare `lightning [...filters]`: watch in a TTY, run once otherwise.
 withFlags(
   cli.command("[...filters]", "Run tests (watch in a TTY, run once in CI)"),
-).action((filters: string[], flags: CliFlags) =>
-  shouldWatch(flags) ? watch(filters, flags) : run(filters, flags),
-);
+).action((filters: string[], flags: CliFlags) => run(filters, flags, "auto"));
 
 cli.help((sections) => {
   sections.unshift({

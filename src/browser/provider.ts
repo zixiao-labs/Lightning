@@ -2,13 +2,12 @@
  * Playwright loader for browser mode.
  *
  * Playwright is an optional peer: try importing `playwright` (full package)
- * then `playwright-core` (BYO browsers), first from Lightning's own resolution
- * scope and then from the user's project root — pnpm's strict layout means an
- * undeclared dependency of Lightning wouldn't otherwise be visible here.
+ * then `playwright-core` (BYO browsers). Prefer the user's project version so
+ * the driver matches the browser binaries installed by that project.
  */
-import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { resolve } from "import-meta-resolve";
 import type { BrowserName } from "../types.ts";
 
 export interface BrowserAction {
@@ -57,11 +56,16 @@ export interface PlaywrightConsoleMessage {
 
 export interface PlaywrightContext {
   newPage(): Promise<PlaywrightPage>;
+  tracing: {
+    start(options: { screenshots: boolean; snapshots: boolean }): Promise<void>;
+    startChunk(options: { title: string }): Promise<void>;
+    stopChunk(options?: { path: string }): Promise<void>;
+  };
   close(): Promise<void>;
 }
 
 export interface PlaywrightBrowser {
-  newContext(): Promise<PlaywrightContext>;
+  newContext(options?: { viewport: { width: number; height: number } }): Promise<PlaywrightContext>;
   close(): Promise<void>;
 }
 
@@ -76,23 +80,20 @@ const PLAYWRIGHT_PACKAGES = ["playwright", "playwright-core"];
 export async function loadPlaywrightModule(root: string): Promise<PlaywrightModule> {
   const failures: string[] = [];
 
+  const parent = pathToFileURL(path.join(root, "package.json")).href;
+  for (const pkg of PLAYWRIGHT_PACKAGES) {
+    try {
+      return (await import(resolve(pkg, parent))) as PlaywrightModule;
+    } catch (error) {
+      failures.push(`${pkg} (from ${root}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   for (const pkg of PLAYWRIGHT_PACKAGES) {
     try {
       return (await import(pkg)) as PlaywrightModule;
     } catch (error) {
       failures.push(`${pkg}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  // Resolve from the project under test (covers pnpm strict layouts where the
-  // user's playwright isn't visible from Lightning's own package scope).
-  const require = createRequire(path.join(root, "package.json"));
-  for (const pkg of PLAYWRIGHT_PACKAGES) {
-    try {
-      const resolved = require.resolve(pkg);
-      return (await import(pathToFileURL(resolved).href)) as PlaywrightModule;
-    } catch (error) {
-      failures.push(`${pkg} (from ${root}): ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

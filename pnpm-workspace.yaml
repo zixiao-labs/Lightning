@@ -1,7 +1,6 @@
-# Don't auto-install the optional playwright/playwright-core peers: dev here
-# pins playwright-core (devDependency) to the browser build already cached in
-# ~/Library/Caches/ms-playwright; an auto-installed latest `playwright` would
-# resolve first and demand a browser download.
+allowBuilds:
+  # Test UI uses only browser components and themes, not native GPU effects.
+  '@vgpu/adapter-node': false
+  webgpu: false
+# Keep Playwright optional; CI installs browsers for the pinned dev version.
 autoInstallPeers: false
-minimumReleaseAgeExclude:
-  - '@nasti-toolchain/nasti@3.0.1'

@@ -5,13 +5,10 @@
  *  - `beforeAll`/`afterAll` run once per suite (before/after its tasks),
  *  - `beforeEach` run outer→inner before every test, `afterEach` inner→outer after.
  */
-import type { Hook, Suite, Test, TestError, TestResult } from "../types.ts";
+import type { Hook, Suite, Test, TestAttempt, TestError, TestResult } from "../types.ts";
 import { createScopedExpect, finishTestAssertions, startTestAssertions } from "../expect/index.ts";
 import { withExecutionScope, supportsConcurrentScopes, type ExecutionScope } from "./context.ts";
-
-// Runner deadlines must not be replaced by a test's fake clock.
-const deadlineSetTimeout = globalThis.setTimeout;
-const deadlineClearTimeout = globalThis.clearTimeout;
+import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
 
 export interface RunOptions {
   createBenchmarkContext?: () => import("../bench/context.ts").BenchmarkContext;
@@ -43,7 +40,7 @@ function withTimeout<T>(
   if (ms === 0) return Promise.resolve().then(fn);
   return new Promise<T>((resolve, reject) => {
     let settled = false;
-    const timer = deadlineSetTimeout(() => {
+    const timer = realSetTimeout(() => {
       if (settled) return;
       settled = true;
       reject(new Error(`${label} timed out in ${ms}ms`));
@@ -54,13 +51,13 @@ function withTimeout<T>(
         (value) => {
           if (settled) return;
           settled = true;
-          deadlineClearTimeout(timer);
+          realClearTimeout(timer);
           resolve(value);
         },
         (err) => {
           if (settled) return;
           settled = true;
-          deadlineClearTimeout(timer);
+          realClearTimeout(timer);
           reject(err);
         },
       );
@@ -317,7 +314,7 @@ async function runWithRetry(
   repeatIndex: number,
 ): Promise<TestResult> {
   const retry = Math.max(0, test.retry ?? opts.retry);
-  let last: TestResult | undefined;
+  const attempts: TestAttempt[] = [];
   for (let attempt = 0; attempt <= retry; attempt++) {
     const result = await runAttempt(
       test,
@@ -328,17 +325,21 @@ async function runWithRetry(
       repeatIndex,
       attempt,
     );
-    if (result.state === "pass") return result;
-    last = result;
-  }
-  return (
-    last ?? {
-      fullName: displayName,
-      state: "fail",
-      durationMs: 0,
-      retryCount: retry,
+    const { error, ...metrics } = result;
+    attempts.push(error ? { ...metrics, error: { message: error.message, ...(error.stack ? { stack: error.stack } : {}) } } : metrics);
+    if (result.state === "pass" || attempt === retry) {
+      return {
+        fullName: displayName,
+        state: result.state,
+        durationMs: result.durationMs,
+        ...(result.error ? { error: result.error } : {}),
+        ...(attempt > 0 ? { retryCount: attempt } : {}),
+        ...(repeatIndex > 1 ? { repeatIndex } : {}),
+        attempts,
+      };
     }
-  );
+  }
+  throw new Error(`Invalid retry count: ${retry}`);
 }
 
 async function runAttempt(
@@ -349,7 +350,7 @@ async function runAttempt(
   afterEach: Array<Hook["fn"]>,
   repeatIndex: number,
   attempt: number,
-): Promise<TestResult> {
+): Promise<Omit<TestAttempt, "error"> & { error?: TestError }> {
   const scope: ExecutionScope = { finished: [], failed: [], snapshotName: displayName, snapshotCounts: new Map() };
   scope.context = {
     get bench() {
@@ -365,6 +366,7 @@ async function runAttempt(
   };
   return withExecutionScope(scope, async () => {
     const timeout = test.timeout ?? opts.defaultTimeout;
+    const startTime = performance.timeOrigin + performance.now();
     const start = performance.now();
     let error: unknown;
     let failed = false;
@@ -417,12 +419,12 @@ async function runAttempt(
     try { await withExecutionScope(scope, () => opts.onTestEnd?.(displayName)); }
     catch (err) { capture(err); }
     return {
-      fullName: displayName,
       state: failed ? "fail" : "pass",
       durationMs: performance.now() - start,
+      startTime,
+      retryIndex: attempt,
+      repeatIndex: repeatIndex - 1,
       ...(failed ? { error: toError(error) } : {}),
-      ...(attempt > 0 ? { retryCount: attempt } : {}),
-      ...(repeatIndex > 1 ? { repeatIndex } : {}),
     };
   });
 }

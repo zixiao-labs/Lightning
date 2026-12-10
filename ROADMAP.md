@@ -3,7 +3,8 @@
 > Lightning : Nasti = Vitest : Vite。复用 Nasti 的解析、转译和模块执行，
 > Lightning 专注收集、调度、断言/Mock、环境、覆盖率和报告。
 >
-> 本轮对齐目标：**Vitest 5.0.3 的兼容核心与选定新 API**，不是完整复刻 Vitest。
+> 本轮对齐目标：**Vitest 5.1.2 的兼容核心与选定新 API**，不是完整复刻 Vitest。
+> 同时参考工作区 `vitest` 的 `f0852171e`（5.2 开发版）；实验性 seed/shrink 等不计入交付。
 > 下面的「完成」以实际交付和验收为准；兼容边界单独列出，不冒充已完成。
 
 ## 1. 已交付里程碑
@@ -31,6 +32,12 @@
 - [x] `test.projects`、`maxWorkers`、`defineProject`、`--project`，保留旧配置别名。
 - [x] projects 的内联、文件、目录、正 glob、嵌套及默认继承。
 - [x] Vitest 5 风格的上下文 `bench` 子集；保留路线图原有顶层 bench API。
+- [x] Test UI：搜索、状态筛选、失败详情、重试记录、重跑、更新快照。
+      使用紫霄 UI Kits 的七种风格和九种预设配色，支持明、暗、跟随系统。
+- [x] 多项目 watch：Node 和 Browser Mode 共用发现、排队重跑、报告和退出流程。
+- [x] 浏览器命名实例、独立 viewport 和可选原生 Playwright traces。
+- [x] `--last-failed`（文件粒度）、JSON 重试/重复尝试记录、
+      `vi.waitFor` / `vi.waitUntil` 和 Temporal 时间入参。
 
 ### 正确性债务
 
@@ -112,9 +119,10 @@ Firefox/WebKit 的 V8 coverage 明确拒绝；可使用 Istanbul。对应二进�
 - [ ] 把基础 module-mock hoisting 的剩余字符串改写统一到 AST/source-map 管线。
 - [ ] `test.extend` fixtures、around hooks、tags/annotations。
 - [ ] Vitest 5 交错基准采样、专用比较 matcher、custom providers、from/writeResult。
-- [ ] 多项目同时 watch、类型测试 watch、WebdriverIO、VM pools。
+- [ ] 类型测试 watch、WebdriverIO、VM pools。
 - [ ] 任意用户 transform 链的 V8 映射恢复、React compiler 完整映射。
-- [ ] Trace view/UI/doctor/fs module cache；按实际需求评估，不与 Vitest 全量竞赛。
+- [ ] Vitest 的集成 Trace Viewer、静态 HTML reporter、`--since-last-run`、
+      `doctor`、fs module cache 和 5.2 实验性 seed/shrink。
 - [ ] 武陵集成：**延期**，等武陵重构后的协议和鉴权约定。
 
 ## 7. 复验命令

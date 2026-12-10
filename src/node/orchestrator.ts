@@ -4,44 +4,22 @@
  */
 import path from "node:path";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { glob } from "tinyglobby";
 import type { FileResult, ResolvedLightningConfig, RunSummary } from "../types.ts";
 import {
-  resolveLightningConfigs,
-  resolveRootLightningConfig,
+  resolveWorkspace,
   type ConfigOverrides,
 } from "../config/resolve.ts";
-import { reportCoverage } from "./test-server.ts";
-import { createIstanbulCoverageReport } from "../coverage/istanbul.ts";
+import { coverageFailure } from "./run-coverage.ts";
+import { discover, discoverRuntime } from "./discover.ts";
+import { loadFailureHistory } from "./last-failed.ts";
 import { createReporterManager, type ReporterManager } from "../reporters/index.ts";
-import { createRunSummary } from "../reporters/summary.ts";
+import { createRunSummary, fileFailed } from "../reporters/summary.ts";
 import { runFilesInBrowser } from "../browser/pool.ts";
 import { runFilesInPool } from "./pool.ts";
 import { applyShard } from "./sharding.ts";
 import { detectGlobalOnly } from "./only.ts";
-import { runTypechecks, TYPECHECK_INCLUDE, isTypeTestFile } from "../typecheck/index.ts";
+import { runTypechecks, TYPECHECK_INCLUDE } from "../typecheck/index.ts";
 import { runBenchmarks, BENCH_INCLUDE, formatBenchmarkReport, type BenchmarkBaseline } from "../bench/runner.ts";
-
-async function discover(
-  config: ResolvedLightningConfig,
-  fileFilters: string[],
-  include = config.include,
-  exclude = config.exclude,
-): Promise<string[]> {
-  const matches = await glob(include, {
-    cwd: config.root,
-    ignore: exclude,
-    absolute: true,
-    dot: false,
-    followSymbolicLinks: false,
-  });
-  const normalized = matches.map((m) => m.split(path.sep).join("/")).sort();
-  if (fileFilters.length === 0) return normalized;
-  const needles = fileFilters.map((n) => n.split(path.sep).join("/"));
-  return normalized.filter((file) =>
-    needles.some((needle) => file.includes(needle)),
-  );
-}
 
 export interface RunResult {
   summary: RunSummary;
@@ -56,6 +34,7 @@ async function runSingleConfig(
   hasGlobalOnly: boolean,
   reporter: ReporterManager,
 ): Promise<FileResult[]> {
+  if (overrides.lastFailed && !files.length && !typeFiles.length) return [];
   const onFileDone = (file: FileResult) => reporter.onFileDone(file);
   const fileResults = config.browser.enabled
     ? await runFilesInBrowser({ config, files, hasGlobalOnly, onFileDone })
@@ -64,16 +43,10 @@ async function runSingleConfig(
   for (const file of typeResults) await onFileDone(file);
   fileResults.push(...typeResults);
 
-  if (config.coverage.enabled) {
-    const scripts = fileResults.flatMap((file) => file.coverage ?? []);
-    const report = config.coverage.provider === "istanbul"
-      ? await createIstanbulCoverageReport(config, fileResults.map((file) => file.istanbulCoverage ?? {}))
-      : await reportCoverage(config, scripts);
-    if (report.thresholdErrors.length > 0) {
-      const failure: FileResult = { filepath: path.join(config.root, "coverage"), results: [], durationMs: 0, error: { message: report.thresholdErrors.join("\n") } };
-      fileResults.push(failure);
-      await reporter.onFileDone(failure);
-    }
+  const failure = await coverageFailure(config, fileResults);
+  if (failure) {
+    fileResults.push(failure);
+    await onFileDone(failure);
   }
 
   return fileResults;
@@ -82,23 +55,33 @@ async function runSingleConfig(
 export async function runTests(
   overrides: ConfigOverrides = {},
   fileFilters: string[] = [],
+  workspace?: Awaited<ReturnType<typeof resolveWorkspace>>,
 ): Promise<RunResult> {
-  const entries = await resolveLightningConfigs(overrides);
-  const rootConfig = await resolveRootLightningConfig(overrides);
+  const { entries, rootConfig } = workspace ?? await resolveWorkspace(overrides);
+  if (rootConfig.ui) throw new Error("Test UI requires watch mode. Use lightning --ui or lightning watch --ui.");
   const reporter = await createReporterManager(rootConfig);
-  const plans = await Promise.all(entries.map(async (entry) => ({
+  const history = await loadFailureHistory(rootConfig.root);
+  const discovered = await Promise.all(entries.map(async (entry) => ({
     ...entry,
-    files: applyShard((await discover(entry.config, fileFilters)).filter((file) => !isTypeTestFile(file)), entry.config.shard),
-    typeFiles: entry.config.typecheck.enabled ? applyShard(await discover(entry.config, fileFilters, TYPECHECK_INCLUDE), entry.config.shard) : [],
+    files: await discoverRuntime(entry.config, fileFilters),
+    typeFiles: entry.config.typecheck.enabled ? await discover(entry.config, fileFilters, TYPECHECK_INCLUDE) : [],
   })));
-  const hasGlobalOnly = await detectGlobalOnly(plans.flatMap((plan) => plan.files));
-  await reporter.onStart(plans.reduce((count, plan) => count + plan.files.length * (plan.config.browser.enabled ? plan.config.browser.browsers.length : 1) + plan.typeFiles.length, 0), rootConfig.root);
+  const plans = discovered.map((entry) => {
+    const select = (files: string[]) => applyShard(overrides.lastFailed ? history.select(entry.config, files) : files, entry.config.shard);
+    return { ...entry, files: select(entry.files), typeFiles: select(entry.typeFiles) };
+  });
+  const hasGlobalOnly = await detectGlobalOnly(
+    (overrides.lastFailed ? discovered : plans).flatMap((plan) => plan.files));
+  await reporter.onStart(plans.reduce((count, plan) => count + plan.files.length * (plan.config.browser.enabled ? plan.config.browser.instances.length : 1) + plan.typeFiles.length, 0), rootConfig.root);
   const start = performance.now();
   const files: FileResult[] = [];
   for (const plan of plans) {
-    files.push(...await runSingleConfig(plan.config, plan.overrides, plan.files, plan.typeFiles, hasGlobalOnly, reporter));
+    const results = await runSingleConfig(plan.config, plan.overrides, plan.files, plan.typeFiles, hasGlobalOnly, reporter);
+    history.record(plan.config, results, new Set([...plan.files, ...plan.typeFiles]), hasGlobalOnly);
+    files.push(...results);
   }
   const summary = createRunSummary(files, performance.now() - start);
+  await history.save();
   await reporter.onFinished(files, summary);
   return { summary, files };
 }
@@ -107,8 +90,7 @@ export async function runBenchmarkTests(
   overrides: ConfigOverrides = {},
   fileFilters: string[] = [],
 ): Promise<RunResult> {
-  const entries = await resolveLightningConfigs(overrides);
-  const rootConfig = await resolveRootLightningConfig(overrides);
+  const { entries, rootConfig } = await resolveWorkspace(overrides);
   const reporter = await createReporterManager(rootConfig);
   const plans = await Promise.all(entries.map(async ({ config }) => ({
     config, files: applyShard(await discover(config, fileFilters, BENCH_INCLUDE), config.shard),
@@ -134,7 +116,7 @@ export async function runBenchmarkTests(
     for (const file of fileResults) await reporter.onFileDone(file);
     results.push(...fileResults);
   }
-  if (rootConfig.benchmark.baseline && !results.some((file) => file.error || file.results.some((result) => result.state === "fail"))) {
+  if (rootConfig.benchmark.baseline && !results.some(fileFailed)) {
     const target = path.resolve(rootConfig.root, rootConfig.benchmark.baseline);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, JSON.stringify(output, null, 2) + "\n");

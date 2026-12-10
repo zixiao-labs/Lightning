@@ -26,4 +26,5 @@
     "moduleDetection": "force",
     "skipLibCheck": true,
   },
+  "exclude": ["dist", "node_modules", "test/.*-integration-*/**", "test/.browser-workflows-*/**"],
 }

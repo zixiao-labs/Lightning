@@ -32,7 +32,11 @@ For globals, include `@lightning-js/lightning/globals` in `compilerOptions.types
 Lightning does not claim full Chai/Vitest/Jest compatibility. Currently unsupported:
 
 - `test.extend` fixtures, `aroundEach` / `aroundAll`, tags and annotations.
-- Vitest UI, trace view, `doctor`, VM pools and file-system module caches.
+- Vitest's static HTML reporter, source editing, and integrated trace viewer.
+  `lightning --ui` provides a separate live UI and can show paths to native
+  Playwright trace archives. `--last-failed` reruns files, not individual tests.
+- `--since-last-run`, `doctor`, VM pools, file-system module caches, and the
+  experimental seeded/shrinking APIs on Vitest's development branch.
 - Vitest's full benchmark comparison matcher/provider/from/writeResult APIs.
 - Complete Jest config mapping, Jest custom transformers and full automocking.
 - Complete ESM live-binding-preserving module-mock transformation. Current

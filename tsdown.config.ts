@@ -1,4 +1,8 @@
 import { defineConfig } from "tsdown";
+import { fileURLToPath } from "node:url";
+import license from "unplugin-license/rolldown";
+
+const uiKitStyles = import.meta.resolve("@zixiao-labs/ui-kits-react/styles.css");
 
 export default defineConfig([
   // Node surface: CLI, programmatic API, pool worker, and the ./browser
@@ -14,7 +18,7 @@ export default defineConfig([
     },
     format: "esm",
     platform: "node",
-    target: "node20",
+    target: "node22.12",
     dts: true,
     clean: true,
     deps: { neverBundle: ["@nasti-toolchain/nasti"] },
@@ -33,5 +37,30 @@ export default defineConfig([
     deps: { alwaysBundle: ["expect-type"], onlyBundle: ["expect-type"] },
     // Emit .mjs like the node config so plugin.ts can address one filename.
     fixedExtension: true,
+  },
+  // A self-contained UI shipped with the CLI; React and the kit are build-only
+  // dependencies and are never loaded by the runner or workers.
+  {
+    entry: { "test-ui": "src/ui/client.tsx" },
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+    outDir: "dist/test-ui",
+    clean: false,
+    dts: false,
+    minify: true,
+    deps: {
+      alwaysBundle: [/.+/],
+      onlyBundle: ["react", "react-dom", "scheduler", "@zixiao-labs/ui-kits-react", "@material/material-color-utilities", "@vgpu/core", "@vgpu/wgsl", "vgpu"],
+    },
+    define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [license({ output: { file: "NOTICE.md" } })],
+    copy: [
+      "src/ui/index.html",
+      "src/ui/test-ui.css",
+      { from: fileURLToPath(uiKitStyles), rename: "ui-kit.css" },
+      { from: fileURLToPath(new URL("LICENSE.glisse", uiKitStyles)), rename: "LICENSE-Glisse.txt" },
+      { from: "docs/brand/lightning-mark.svg", rename: "lightning.svg" },
+    ],
   },
 ]);

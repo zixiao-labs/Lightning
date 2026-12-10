@@ -52,7 +52,7 @@ export function createDefaultReporter(opts: ReporterOptions): Reporter {
     onFileDone(file) {
       const name = fileLabel(opts, file);
       const envLabel =
-        file.browser ?? (file.environment && file.environment !== "node" ? file.environment : undefined);
+        file.browserInstance ?? file.browser ?? (file.environment && file.environment !== "node" ? file.environment : undefined);
       const env = envLabel ? c.dim(` (${envLabel})`) : "";
       if (file.error) {
         console.log(`${c.red("✗")} ${c.red(name)} ${c.dim("(failed to load)")}${env}`);

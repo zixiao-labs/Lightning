@@ -53,7 +53,9 @@ failure callbacks.
 The options form is `test(name, options, fn)`. Supported runnable options include
 `skip`, `only`, `todo`, `fails`, `timeout`, `retry`, `repeats`, `concurrent`,
 and `sequential`. Timeout values are milliseconds; retry counts specify additional
-attempts after a failure.
+attempts after a failure. Programmatic results and the JSON reporter expose
+each executed attempt under `TestResult.attempts`, with state, duration,
+start time, error, and zero-based retry/repeat indexes.
 
 ```ts
 import { expect, test } from "@lightning-js/lightning";

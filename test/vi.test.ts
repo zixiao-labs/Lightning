@@ -50,4 +50,57 @@ describe("vi runtime", () => {
     expect(calls).toEqual(["interval:1704067200025", "timeout", "interval:1704067200050"]);
     clearInterval(interval);
   });
+
+  test("system time mocks Date without installing fake timers and preserves delays when changed", async () => {
+    const now = 1704067200025;
+    vi.setSystemTime({ epochMilliseconds: now });
+    expect(Date.now()).toBe(now);
+    expect(Date()).toBe(new Date(now).toString());
+    expect(vi.getMockedSystemTime()?.getTime()).toBe(now);
+    expect(vi.isFakeTimers()).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    vi.useFakeTimers();
+    const callback = vi.fn();
+    setTimeout(callback, 10);
+    vi.setSystemTime(now + 1000);
+    vi.advanceTimersByTime(9);
+    expect(callback).toHaveBeenCalledTimes(0);
+    vi.advanceTimersByTime(1);
+    expect(callback).toHaveBeenCalledTimes(1);
+  });
+
+  test("running pending fake timers leaves a finite clock and honors self-cancellation", () => {
+    vi.useFakeTimers({ now: 0 });
+    const callback = vi.fn();
+    const id = setInterval(() => { callback(); clearInterval(id); }, 0);
+    setTimeout(() => setTimeout(callback, 5), 2);
+    vi.runOnlyPendingTimers();
+    expect(Date.now()).toBe(2);
+    expect(callback).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(5);
+    expect(callback).toHaveBeenCalledTimes(2);
+  });
+
+  test("waitFor retries errors and waitUntil polls truthy values with fake timers", async () => {
+    vi.useFakeTimers({ now: 0 });
+    let ready = false;
+    setTimeout(() => { ready = true; }, 10);
+    const value = await vi.waitFor(() => {
+      if (!ready) throw new Error("not ready");
+      return false;
+    }, { interval: 4, timeout: 250 });
+    expect(value).toBe(false);
+    expect(await vi.waitUntil(async () => ready && "ready", 100)).toBe("ready");
+    await expect(vi.waitUntil(() => { throw new Error("broken"); }, { message: "waiting for data" }))
+      .rejects.toThrow("waiting for data: broken");
+    await expect(vi.waitFor(() => new Promise(() => {}), { timeout: 10, message: "waiting for API" }))
+      .rejects.toThrow("waiting for API: Timed out");
+  });
+
+  test("expect.poll keeps its own deadline on fake timers", async () => {
+    vi.useFakeTimers();
+    const poll = expect.poll(() => new Promise(() => {}), { timeout: 10 }).toBe(1);
+    const error = await Promise.resolve(poll).catch((error: unknown) => error);
+    expect(error instanceof Error && error.message).toBe("expect.poll timed out in 10ms");
+  });
 });

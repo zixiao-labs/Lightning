@@ -8,6 +8,8 @@ import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { chromium } from "playwright-core";
+import { themePresets, zixiaoDarkColors } from "@zixiao-labs/ui-kits-react/theme";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const fixture = new URL("./__fixtures__/browser-workflows/", import.meta.url);
@@ -111,4 +113,131 @@ test("browser watch reruns affected dependencies and batches changes during a ru
   assert.equal(result.code, 0, run.output());
   assert.equal(result.signal, null);
   assert.match(run.output(), /browser watch stopped/);
+});
+
+test("named browser instances honor their viewports and keep native traces only for failures", { timeout: 30000 }, async (t) => {
+  const dir = await temporaryFixture(t);
+  await writeFile(path.join(dir, "lightning.config.mjs"), `export default { test: {
+    include: ["viewport.spec.ts"], isolate: false,
+    browser: { enabled: true, traceView: "failure-only", instances: [
+      { browser: "chromium", name: "phone", viewport: { width: 390, height: 700 } },
+      { browser: "chromium", name: "desktop", viewport: { width: 1280, height: 800 } },
+    ] },
+  } };`);
+  await writeFile(path.join(dir, "viewport.spec.ts"), `
+    import { test, expect } from "@lightning-js/lightning";
+    test("narrow", () => expect(innerWidth).toBe(390));
+  `);
+  const run = start(["run", "--root", dir, "--reporter", "json"]);
+  t.after(() => { if (run.child.exitCode === null) run.child.kill("SIGKILL"); });
+  assert.equal((await finish(run)).code, 1, run.output());
+  const { files } = JSON.parse(run.output());
+  assert.deepEqual(files.map((file) => [file.browserInstance, file.results[0].state]),
+    [["phone", "pass"], ["desktop", "fail"]]);
+  assert.equal(files[0].browserTrace, undefined);
+  assert.match(files[1].browserTrace, /browser-traces[/\\].+\.zip$/);
+  assert.equal((await readFile(files[1].browserTrace)).subarray(0, 2).toString(), "PK");
+});
+
+test("Test UI watches Node and browser projects, reruns, and renders every UI Kits theme", { timeout: 45000 }, async (t) => {
+  const dir = await temporaryFixture(t);
+  await writeFile(path.join(dir, "lightning.config.mjs"), `export default { test: {
+    ui: true, projects: [
+      { test: { name: "first", include: ["one.case.ts"] } },
+      { test: { name: "second", include: ["two.case.ts"] } },
+      { test: { name: "third", include: ["browser.case.ts"], browser: {
+        enabled: true, instances: [{ browser: "chromium", name: "desk" }],
+      } } },
+    ],
+  } };`);
+  await writeFile(path.join(dir, "leaf.ts"), "export const value = 1;");
+  await writeFile(path.join(dir, "middle.ts"), "export { value } from './leaf';");
+  await writeFile(path.join(dir, "one.case.ts"), `
+    import { test, expect } from "vitest";
+    import { value } from "./middle";
+    test("dependency result", () => expect(value).toBe(2));
+  `);
+  await writeFile(path.join(dir, "two.case.ts"), `
+    import { test, expect } from "vitest";
+    test("independent", () => expect("old").toMatchSnapshot());
+  `);
+  await writeFile(path.join(dir, "browser.case.ts"), `
+    import { test, expect, vi } from "vitest";
+    test("browser facts", () => {
+      vi.useFakeTimers();
+      expect(document.querySelector("body")).not.toBeNull();
+    });
+  `);
+  const run = start(["--root", dir, "--no-open"]);
+  t.after(async () => {
+    if (run.child.exitCode === null) run.child.kill("SIGTERM");
+    await finish(run);
+  });
+  await waitFor(run, (out) => /Lightning Test UI: http:\/\/127\.0\.0\.1:\d+\/#[a-f0-9]+/.test(out));
+  const ui = new URL(/Lightning Test UI: (\S+)/.exec(run.output())[1]);
+  const headers = { Authorization: `Bearer ${ui.hash.slice(1)}` };
+  const api = (route, options) => fetch(new URL(`/api/${route}`, ui), options);
+  assert.equal((await api("state")).status, 403);
+  assert.equal((await api("run/all", { method: "POST", headers: { ...headers, Origin: "https://example.test" } })).status, 404);
+  assert.equal((await api("run/file/00000000-0000-0000-0000-000000000000", {
+    method: "POST", headers: { ...headers, Origin: ui.origin },
+  })).status, 404);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await page.goto(ui.href);
+  await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
+  await page.getByText("expected 1 to be 2", { exact: false }).first().waitFor();
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 1);
+  await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).click();
+  await page.getByText("browser facts", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 390, height: 720 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const state = await api("state", { headers });
+  assert.equal((await api("state", { headers: { ...headers, "If-None-Match": state.headers.get("etag") } })).status, 304);
+
+  const style = page.getByLabel("Style", { exact: true });
+  const mode = page.getByLabel("Mode", { exact: true });
+  const palette = page.getByLabel("Palette", { exact: true });
+  for (const name of ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"]) {
+    await style.selectOption(name);
+    await page.locator(`html[data-zx-style="${name}"]`).waitFor({ state: "attached" });
+    assert.ok(await page.locator("html").evaluate((html) => getComputedStyle(html).getPropertyValue("--zx-surface").trim()));
+  }
+  await mode.selectOption("dark");
+  await page.locator('html[data-zx-color-mode="dark"]').waitFor({ state: "attached" });
+  for (const name of Object.keys(themePresets)) {
+    await palette.selectOption(name);
+    await page.waitForFunction((primary) =>
+      document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, themePresets[name].primary.toLowerCase());
+  }
+  await palette.selectOption("zixiaoDark");
+  await page.waitForFunction((primary) =>
+    document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, zixiaoDarkColors.primary);
+  await page.reload();
+  assert.equal(await style.inputValue(), "brutalist");
+  assert.equal(await palette.inputValue(), "zixiaoDark");
+  await page.getByRole("button", { name: "Rerun failed" }).click();
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 2);
+  await writeFile(path.join(dir, "leaf.ts"), "export const value = 2;");
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 3);
+  await page.getByRole("button", { name: "Rerun failed", disabled: true }).waitFor();
+  await page.getByRole("searchbox").fill("independent");
+  await page.getByRole("heading", { name: "two.case.ts" }).waitFor();
+  await page.getByRole("button", { name: "Rerun file" }).click();
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 4);
+  assert.equal((run.output().match(/independent/g) ?? []).length, 2);
+
+  await writeFile(path.join(dir, "two.case.ts"), (await readFile(path.join(dir, "two.case.ts"), "utf8")).replace('"old"', '"updated"'));
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 5);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Update snapshots" }).click();
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 6);
+  assert.match(await readFile(path.join(dir, "__snapshots__", "two.case.ts.snap"), "utf8"), /updated/);
+  assert.deepEqual(pageErrors, []);
+  run.child.kill("SIGTERM");
+  assert.equal((await finish(run)).code, 0, run.output());
 });
