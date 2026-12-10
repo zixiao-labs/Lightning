@@ -206,6 +206,8 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
     await style.selectOption(name);
     await page.locator(`html[data-zx-style="${name}"]`).waitFor({ state: "attached" });
     assert.ok(await page.locator("html").evaluate((html) => getComputedStyle(html).getPropertyValue("--zx-surface").trim()));
+    const radius = await page.locator(".workspace").evaluate((workspace) => parseFloat(getComputedStyle(workspace).borderTopLeftRadius));
+    assert.ok(radius <= 32, `${name} panel must use a container radius, not the button radius`);
   }
   await mode.selectOption("dark");
   await page.locator('html[data-zx-color-mode="dark"]').waitFor({ state: "attached" });
