@@ -263,4 +263,14 @@ cli.help((sections) => {
 });
 cli.version(readVersion());
 
-cli.parse();
+// CAC canonicalizes declared option names before parsing, but not the argv
+// keys it uses to recognize booleans. Normalize only flag names, not their
+// values, so `--last-failed spec.ts` retains `spec.ts` as a positional filter.
+let optionsEnded = false;
+cli.parse(process.argv.map((arg, index) => {
+  if (index < 2) return arg;
+  if (arg === "--") optionsEnded = true;
+  if (optionsEnded) return arg;
+  return arg.replace(/^(--(?:no-)?)([^.=]+)/, (_match, prefix: string, name: string) =>
+    prefix + name.replace(/-([a-z])/g, (_dash, letter: string) => letter.toUpperCase()));
+}));

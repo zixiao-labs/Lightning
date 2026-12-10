@@ -29,7 +29,10 @@
         not full Vitest/Jest feature parity.</p>
       <pre><code>pnpm add -D @lightning-js/lightning
 pnpm exec lightning run
-pnpm exec lightning watch</code></pre>
+pnpm exec lightning --ui</code></pre>
+      <p>Test UI watches Node and Browser Mode projects together. Search test names,
+        inspect failures, and rerun tests without leaving the browser. It supports
+        every built-in Zixiao UI Kits style and palette preset.</p>
       <pre><code>import { test, expect } from "@lightning-js/lightning";
 
 test("adds", () => expect(1 + 2).toBe(3));
@@ -50,7 +53,7 @@ export default defineConfig({
 });</code></pre>
       <p>Use <code>--project unit</code> to filter. Inline, path/glob and nested
         projects inherit defaults; <code>extends: false</code> opts out.
-        Reporters aggregate once across projects. Watch one project at a time.</p>
+        Reporters aggregate once across projects per run.</p>
       <h3>Coverage, reports and type tests</h3>
       <pre><code>pnpm exec lightning run --coverage --coverage-provider istanbul
 pnpm exec lightning run --reporter junit --output-file artifacts/junit.xml
@@ -87,9 +90,11 @@ pnpm exec lightning watch --browser</code></pre>
         Vitest 5.1.2 的核心 API。要求 Node.js ≥22.12.0，不宣称完整复刻 Vitest/Jest。</p>
       <pre><code>pnpm add -D @lightning-js/lightning
 pnpm exec lightning run
-pnpm exec lightning watch
+pnpm exec lightning --ui
 pnpm exec lightning run --typecheck
 pnpm exec lightning bench</code></pre>
+      <p>Test UI 支持 Node 与浏览器项目同时监视，提供搜索、状态筛选、失败详情和重跑，
+        包含紫霄 UI Kits 的全部内置风格和配色预设。</p>
       <h3>配置与迁移</h3>
       <ul>
         <li>配置助手从 <code>@lightning-js/lightning/config</code> 导入，
@@ -128,7 +133,7 @@ pnpm test:bench</code></pre>
       <h2>Compatibility / 兼容边界</h2>
       <p>Not yet implemented / 尚未实现：fixtures/test.extend、around hooks、
         tags/annotations、VM pools、WebdriverIO、完整自动 module mock/ESM live bindings、
-        多项目/类型测试 watch、Vitest UI/trace/doctor/fs cache，以及完整交错基准 provider
+        类型测试 watch、Vitest 集成 Trace Viewer、静态 HTML 报告、doctor、fs cache，以及完整交错基准 provider
         和比较 matcher。未知 V8 转换映射会明确报错，不生成伪正确数据。</p>
       <p><strong>Wuling / 武陵：</strong>integration is postponed while Wuling is
         rebuilt. 本轮延期，不虚构服务接口或鉴权协议。</p>

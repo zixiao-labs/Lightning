@@ -25,6 +25,7 @@ test("documentation preview serves both languages without exposing repository fi
   const html = await response.text();
   assert.match(html, /lang="en"/);
   assert.match(html, /lang="zh-CN"/);
-  assert.match(html, /Vitest 5\.0\.3/);
+  assert.match(html, /Vitest 5\.1\.2/);
+  assert.match(html, /lightning --ui/);
   assert.equal((await fetch(`${address}/package.json`)).status, 404);
 });
