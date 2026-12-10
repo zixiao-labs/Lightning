@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lightning · 标志与应用预览</title>
+<link rel="icon" href="icons/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="preview.css">
+<main>
+  <header class="masthead">
+    <h1><span>Zixiao Labs</span><i>/</i>Lightning</h1>
+    <a href="lightning-mark.svg" download>下载标志 SVG ↓</a>
+  </header>
+  <div class="proof-controls">
+    <div class="sizes" aria-label="图标尺寸对照">
+      <span><img src="icons/favicon.svg" width="16" height="16" alt="">16 px</span>
+      <span><img src="icons/favicon.svg" width="24" height="24" alt="">24 px</span>
+      <span><img src="icons/favicon.svg" width="32" height="32" alt="">32 px</span>
+    </div>
+    <button type="button" id="swap">互换深浅背景 ⇄</button>
+  </div>
+  <div class="applications">
+    <section class="application" aria-labelledby="readme-title">
+      <h2 id="readme-title">README.md</h2>
+      <div class="readme panel" data-theme="light" lang="en">
+        <img class="readme-logo on-light" src="lightning-logo-light.svg" alt="Lightning" width="284" height="64">
+        <img class="readme-logo on-dark" src="lightning-logo-dark.svg" alt="Lightning" width="284" height="64">
+        <p>A Nasti-native testing framework for Node.js, DOM emulators and real browsers.</p>
+        <h3>Quick start</h3>
+        <pre><code>pnpm add -D @lightning-js/lightning
+pnpm exec lightning run</code></pre>
+      </div>
+    </section>
+    <section class="application" aria-labelledby="ui-title">
+      <h2 id="ui-title">Test UI <span>静态运行快照</span></h2>
+      <div class="runner panel" data-theme="dark" lang="en">
+        <div class="toolbar">
+          <div class="small-lockup"><img src="icons/lightning-icon.svg" width="28" height="28" alt=""><strong>Lightning</strong></div>
+          <span class="tool-name">Test UI</span><span class="duration">184 ms</span>
+        </div>
+        <div class="summary"><b>16 tests</b><span class="pass">✓ 13 passed</span><span class="fail">× 1 failed</span><span>1 skipped</span><span>1 todo</span></div>
+        <div class="run-body">
+          <nav class="files" aria-label="Test files">
+            <div class="group-title">Test files <span>3</span></div>
+            <button type="button" data-file="failing" aria-pressed="true"><em class="fail" aria-label="Failed">×</em> failing.test.ts</button>
+            <button type="button" data-file="math" aria-pressed="false"><em class="pass" aria-label="Passed">✓</em> math.test.ts</button>
+            <button type="button" data-file="strings" aria-pressed="false"><em class="pass" aria-label="Passed">✓</em> strings.test.ts</button>
+          </nav>
+          <div class="results" aria-live="polite" id="results"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<script src="preview.js"></script>
+</html>

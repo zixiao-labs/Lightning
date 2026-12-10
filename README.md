@@ -1,4 +1,9 @@
-# Lightning ⚡️
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lightning-logo-dark.svg">
+    <img src="docs/brand/lightning-logo-light.svg" alt="Lightning" width="284" height="64">
+  </picture>
+</h1>
 
 A Nasti-native testing framework for Node.js, DOM emulators and real browsers.
 Lightning reuses Nasti's TypeScript/JSX, ESM and module pipeline; Playwright powers
