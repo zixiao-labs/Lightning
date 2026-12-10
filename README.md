@@ -41,6 +41,8 @@ Use `run`, `watch`, `--watch` or `--no-watch` to choose explicitly.
 
 ### Test UI
 
+In a project that has `@lightning-js/lightning` installed:
+
 ```sh
 pnpm exec lightning --ui            # start a live watch session
 pnpm exec lightning --ui --no-open  # print the URL without opening a browser
@@ -54,6 +56,18 @@ Lightning and supports all seven [Zixiao UI Kits](https://github.com/zixiao-labs
 styles, all nine palette presets (plus Zixiao's optimized dark variant), and
 light, dark, or system mode. No extra UI package or Playwright installation
 is needed for Node tests.
+
+From a fresh checkout of this repository, preview the UI with the bundled
+example instead. `pnpm exec lightning` does not find the repository's own CLI:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev:ui --no-open
+```
+
+The example includes one intentionally failing test to demonstrate the failure
+view. To run the locally built CLI against a different root, use
+`node bin/lightning.mjs --root <path> --ui`.
 
 ### Agent skill
 

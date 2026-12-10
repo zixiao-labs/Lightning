@@ -61,6 +61,7 @@
   ],
   "scripts": {
     "build": "tsdown",
+    "dev:ui": "pnpm build && node bin/lightning.mjs --root playground/basic --ui",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node bin/lightning.mjs run --root .",
     "test:runtime": "node --experimental-transform-types --test src/runtime/runtime.spec.ts",
