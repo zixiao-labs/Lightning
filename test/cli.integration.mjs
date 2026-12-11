@@ -1,8 +1,9 @@
 /** Built-package/CLI contract tests: pnpm build && node --test test/cli.integration.mjs */
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -134,6 +135,31 @@ test("concurrent runs preserve failure history outside their own file filters", 
   assert.equal(JSON.parse(rerun.stdout).summary.failedTests, 2);
 });
 
+test("failure history leaves a live lock alone and recovers it after the owner exits", { timeout: 15000 }, async (t) => {
+  const dir = await fixture(t, { "a.test.ts": broken, "b.test.ts": broken });
+  const lock = path.join(dir, "test-results/.last-failed-v1.json.lock");
+  const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = once(holder, "exit");
+  t.after(async () => { holder.kill(); await exited; });
+  await mkdir(lock, { recursive: true });
+  const owner = `${holder.pid}-${randomUUID()}`;
+  await writeFile(path.join(lock, owner), "");
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  const blocked = await cli(dir, flags);
+  assert.match(blocked.stderr, /Timed out waiting for .*\.lock/);
+  assert.equal(JSON.parse(blocked.stdout).summary.failedTests, 2);
+  assert.deepEqual(await readdir(lock), [owner]);
+
+  holder.kill("SIGKILL");
+  await exited;
+  const recovered = await Promise.all(["a", "b"].map((id) => cli(dir, [...flags, `${id}.test.ts`])));
+  assert.ok(recovered.every(({ code, stderr }) => code === 1 && !stderr), JSON.stringify(recovered));
+  await assert.rejects(readdir(lock), { code: "ENOENT" });
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.stderr, "");
+  assert.equal(JSON.parse(rerun.stdout).summary.failedTests, 2);
+});
+
 test("browser selection validates only the selected project (without launching a browser)", async (t) => {
   const browser = (engine) => ({ enabled: true, instances: [{ browser: engine }] });
   const dir = await fixture(t, {
@@ -148,6 +174,40 @@ test("browser selection validates only the selected project (without launching a
   const mismatch = await cli(dir, ["--browser-name", "chromium", "--project", "firefox"]);
   assert.equal(mismatch.code, 1);
   assert.match(mismatch.stderr, /No configured browser instances match/);
+});
+
+test("--browser-name does not require a matching instance in a selected Node project", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { projects: [
+      { test: { name: "node", browser: { enabled: false, instances: [{ browser: "chromium" }] } } },
+      { test: { name: "firefox", include: ["browser.spec.ts"],
+        browser: { enabled: true, instances: [{ browser: "firefox" }] } } },
+    ] } }),
+    "runtime.test.ts": simple,
+  });
+  const result = await cli(dir, ["--browser-name", "firefox", "--reporter", "json"]);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).files.map(({ projectName }) => projectName), ["node"]);
+});
+
+test("empty project names fall back to distinct names in failure history", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { projects: [
+      { name: "", test: { name: "" }, plugins: [{ name: "fail", transform(code, id) {
+        if (id.endsWith("/same.test.ts")) return code.replace('"pass"', '"fail"');
+      } }] },
+      { test: { name: { label: "" } } },
+    ] } };`,
+    "same.test.ts": 'import {test,expect} from "vitest"; test("shared",()=>expect("pass").toBe(`pass`));',
+  });
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  const results = async (...extra) => {
+    const result = await cli(dir, [...flags, ...extra]);
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    return JSON.parse(result.stdout).files.map(({ projectName, results }) => [projectName, results[0].state]);
+  };
+  assert.deepEqual(await results(), [["project-1", "fail"], ["project-2", "pass"]]);
+  assert.deepEqual(await results("--last-failed"), [["project-1", "fail"]]);
 });
 
 test("browser history does not reuse Node runtime failures but still selects type failures", async (t) => {
@@ -183,6 +243,30 @@ test("filtering a run does not enforce full-project coverage thresholds", async 
   assert.equal(result.code, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).summary.totalFiles, 1);
   assert.ok(JSON.parse(await readFile(path.join(dir, "coverage/coverage-final.json"), "utf8")));
+});
+
+test("--last-failed writes a subset coverage report without checking project thresholds", async (t) => {
+  const spec = (name, expected) => `import {test, expect} from "vitest"; import {value} from "./${name}.js";
+    test("covers ${name}", () => expect(value()).toBe(${expected}));`;
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { coverage: {
+      enabled: true, reporter: ["json"], include: ["*.js"], thresholds: { lines: 100 },
+    } } }),
+    "a.js": "export function value() { return 1; }",
+    "b.js": "export function value() { return 1; }",
+    "a.test.ts": spec("a", 2),
+    "b.test.ts": spec("b", 1),
+  });
+  const flags = ["--reporter", "json", "--pool", "threads"];
+  const first = await cli(dir, flags);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(JSON.parse(first.stdout).summary.totalFiles, 2, first.stdout);
+  await writeFile(path.join(dir, "a.test.ts"), spec("a", 1));
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 0, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath }) => path.basename(filepath)), ["a.test.ts"]);
+  const report = JSON.parse(await readFile(path.join(dir, "coverage/coverage-final.json"), "utf8"));
+  assert.ok(Object.values(report[path.join(dir, "b.js")].s).every((hits) => hits === 0));
 });
 
 test("retry and repeat attempts retain their independent errors and indexes", { timeout: 15000 }, async (t) => {

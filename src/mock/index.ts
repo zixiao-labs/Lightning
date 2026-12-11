@@ -350,6 +350,7 @@ const timers = new Map<number, TimerEntry>();
 function useFakeTimers(options: { now?: number | Date } = {}): typeof vi {
   if (fakeTimersInstalled) return vi;
   fakeTimersInstalled = true;
+  clockShift = 0;
   fakeNow =
     typeof options.now === "object"
       ? options.now.getTime()
@@ -491,18 +492,39 @@ function wait<T>(callback: () => T | Promise<T>, options: number | WaitOptions, 
   const { timeout = 1000, interval = 50, message } = typeof options === "number" ? { timeout: options } : options;
   return new Promise((resolve, reject) => {
     let settled = false;
+    let checking = false;
     let lastError: { value: unknown } | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const fail = (error: unknown) => {
+    const stop = () => {
       settled = true;
       realClearTimeout(deadline);
       if (timer !== undefined) realClearTimeout(timer);
+    };
+    const fail = (error: unknown) => {
+      stop();
       reject(message ? new Error(`${message}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }) : error);
     };
     const deadline = realSetTimeout(() => {
       fail(lastError ? lastError.value : new Error(`Timed out in vi.${until ? "waitUntil" : "waitFor"} after ${timeout}ms`));
     }, timeout);
     async function check() {
+      checking = true;
+      try {
+        const value = await callback();
+        if (settled) return;
+        if (!until || value) {
+          stop();
+          resolve(value);
+        }
+      } catch (error) {
+        if (settled) return;
+        if (until) { fail(error); return; }
+        lastError = { value: error };
+      } finally {
+        checking = false;
+      }
+    }
+    function tick() {
       if (settled) return;
       try {
         if (fakeTimersInstalled) advanceTimersByTime(interval);
@@ -510,23 +532,11 @@ function wait<T>(callback: () => T | Promise<T>, options: number | WaitOptions, 
         fail(error);
         return;
       }
-      try {
-        const value = await callback();
-        if (settled) return;
-        if (!until || value) {
-          settled = true;
-          realClearTimeout(deadline);
-          resolve(value);
-          return;
-        }
-      } catch (error) {
-        if (settled) return;
-        if (until) { fail(error); return; }
-        lastError = { value: error };
-      }
-      timer = realSetTimeout(() => { void check(); }, interval);
+      // The pending callback may itself be waiting on the fake clock.
+      timer = realSetTimeout(tick, interval);
+      if (!checking) void check();
     }
-    void check();
+    tick();
   });
 }
 

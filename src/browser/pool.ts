@@ -96,7 +96,10 @@ function coverageScripts(entries: Awaited<ReturnType<PlaywrightPage["coverage"][
 }
 
 function specUrl(root: string, file: string): string {
-  return "/" + path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/");
+  const pathname = "/" + path.relative(root, file).split(path.sep).join("/");
+  // Nasti resolves the raw request path. Keep path-safe characters such as
+  // '+' and '@' literal, but don't let a filename introduce a query or fragment.
+  return encodeURI(pathname).replace(/[?#]/g, encodeURIComponent);
 }
 
 function toError(value: unknown): TestError {
@@ -185,6 +188,12 @@ async function runFileInBrowser(
   let result: FileResult | undefined;
 
   try {
+    const relative = path.relative(config.root, file);
+    // Nasti 3.1 can't resolve either delimiter in a filename. Sending %23 or
+    // %3F would look up a different literal filename, not the discovered spec.
+    if (/[?#]/.test(relative)) {
+      throw new Error(`Browser Mode cannot load ${relative}: Nasti 3.1 does not support '?' or '#' in spec paths.`);
+    }
     // May throw on a corrupt .snap — surfaced as this file's load error below.
     const snapshotData = readSnapshotData(snapshotPath);
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import type { FileResult, ResolvedLightningConfig } from "../types.ts";
@@ -19,16 +19,62 @@ async function readHistory(cache: string): Promise<Set<string>> {
   }
 }
 
-async function acquireLock(lock: string) {
-  const deadline = performance.now() + 2_000;
-  for (;;) {
-    try {
-      return await open(lock, "wx");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${lock}`);
-      await setTimeout(25);
+async function removeEmptyLock(lock: string) {
+  await rmdir(lock).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error;
+  });
+}
+
+async function releaseLock(lock: string, owner: string) {
+  // Unlink only this owner's entry. A concurrent acquirer may have installed
+  // its own non-empty lock directory before the rmdir below.
+  await rm(path.join(lock, owner), { force: true });
+  await removeEmptyLock(lock);
+}
+
+async function recoverLock(lock: string) {
+  const entries = await readdir(lock).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+  if (!entries) return;
+  if (!entries.length) return removeEmptyLock(lock);
+  if (entries.length !== 1) return;
+  const owner = entries[0]!;
+  const pid = Number(/^([1-9]\d*)-[a-f\d-]{36}$/.exec(owner)?.[1]);
+  if (!Number.isInteger(pid) || pid > 0x7fffffff) return;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    // EPERM also indicates a live process. Never reclaim on timeout alone.
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") await releaseLock(lock, owner);
+  }
+}
+
+async function acquireLock(lock: string): Promise<() => Promise<void>> {
+  const owner = `${process.pid}-${randomUUID()}`;
+  const staging = `${lock}-${owner}`;
+  await mkdir(staging);
+  try {
+    await writeFile(path.join(staging, owner), "");
+    const deadline = performance.now() + 2_000;
+    for (;;) {
+      try {
+        // Publish the directory and its unique owner together. A rename cannot
+        // replace another non-empty directory, even during stale-lock recovery.
+        await rename(staging, lock);
+        return () => releaseLock(lock, owner);
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOTDIR"
+          && !(process.platform === "win32" && (code === "EPERM" || code === "EACCES"))) throw error;
+        await recoverLock(lock);
+        if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${lock}`);
+        await setTimeout(25);
+      }
     }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
@@ -65,7 +111,7 @@ export async function loadFailureHistory(root: string) {
       const lock = `${cache}.lock`;
       try {
         await mkdir(dir, { recursive: true });
-        const handle = await acquireLock(lock);
+        const release = await acquireLock(lock);
         try {
           const latest = await readHistory(cache);
           const before = JSON.stringify([...latest].sort());
@@ -83,7 +129,7 @@ export async function loadFailureHistory(root: string) {
             await rm(staging, { force: true });
           }
         } finally {
-          await handle.close().finally(() => rm(lock, { force: true }));
+          await release();
         }
       } catch (error) {
         console.warn(`[lightning] Could not save failure history ${cache}: ${String(error)}`);

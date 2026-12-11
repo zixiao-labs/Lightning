@@ -263,7 +263,9 @@ function resolveBrowser(
     const headless = overrides.headed ? false : setup.headless ?? fileBrowser?.headless ?? true;
     return { browser, name, headless, ...(viewport ? { viewport } : {}) };
   }).filter(({ browser }) => !requested || requested.includes(browser));
-  if (!instances.length && requireMatch) throw new Error("No configured browser instances match --browser-name.");
+  if (!instances.length && enabled && requireMatch) {
+    throw new Error("No configured browser instances match --browser-name.");
+  }
   const trace = fileBrowser?.traceView === true ? "on"
     : fileBrowser?.traceView === false ? "off" : fileBrowser?.traceView ?? "off";
   if (trace !== "off" && trace !== "on" && trace !== "failure-only") {
@@ -373,9 +375,13 @@ function normalizeReporters(reporters: ReporterConfig[] | undefined): ReporterCo
   return reporters && reporters.length > 0 ? reporters : ["default"];
 }
 
+function explicitProjectName(project: ProjectConfig | undefined) {
+  return displayName(project?.test?.name) || project?.name || undefined;
+}
+
 function projectLabel(config: LightningConfig, project?: ProjectConfig, index?: number) {
-  return displayName(project?.test?.name) ?? project?.name ?? displayName(config.test?.name)
-    ?? (index === undefined ? undefined : `project-${index + 1}`);
+  return explicitProjectName(project) || displayName(config.test?.name)
+    || (index === undefined ? undefined : `project-${index + 1}`);
 }
 
 function resolveOne(
@@ -523,7 +529,7 @@ async function expandProjects(loaded: LoadedConfig): Promise<ProjectConfig[] | u
           test: mergeTestOptions(inherit ? base.test : undefined, child.config.test),
         };
         delete effective.test!.projects;
-        const ownName = displayName(child.config.test?.name) ?? child.config.name;
+        const ownName = explicitProjectName(child.config);
         const pathNames = ownName ? [...names, ownName] : names;
         const nested = child.config.test?.projects ?? child.config.projects;
         if (nested?.length) await walk(effective, child.cwd, nested, pathNames, nextStack);

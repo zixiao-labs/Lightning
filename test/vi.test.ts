@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "@lightning-js/lightning";
+import { setTimeout as delay } from "node:timers/promises";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -94,6 +95,22 @@ describe("vi runtime", () => {
     expect(calls).toEqual([time + 7, time + 15]);
   });
 
+  test("a new fake timer session does not inherit the previous clock shift", () => {
+    vi.useFakeTimers({ now: -8_640_000_000_000_000 });
+    vi.setSystemTime(8_640_000_000_000_000);
+    vi.useRealTimers();
+
+    vi.useFakeTimers({ now: 100 });
+    const callback = vi.fn();
+    setTimeout(() => vi.setSystemTime(10_001), 10);
+    setTimeout(callback, 21);
+    vi.advanceTimersByTime(20);
+    expect(Date.now()).toBe(10_011);
+    expect(callback).toHaveBeenCalledTimes(0);
+    vi.advanceTimersByTime(1);
+    expect(callback).toHaveBeenCalledTimes(1);
+  });
+
   test("waitFor rejects an exception from a timer instead of retrying the callback", async () => {
     vi.useFakeTimers({ now: 0 });
     setTimeout(() => { throw new Error("timer failed"); }, 1);
@@ -116,6 +133,40 @@ describe("vi runtime", () => {
       .rejects.toThrow("waiting for data: broken");
     await expect(vi.waitFor(() => new Promise(() => {}), { timeout: 10, message: "waiting for API" }))
       .rejects.toThrow("waiting for API: Timed out");
+  });
+
+  test.for(["waitFor", "waitUntil"] as const)("%s advances fake timers during async checks without overlapping", async (method) => {
+    vi.useFakeTimers({ now: 0 });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let attempts = 0;
+    const result = await vi[method](async () => {
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      inFlight--;
+      if (++attempts < 2) {
+        if (method === "waitFor") throw new Error("not ready");
+        return false;
+      }
+      return "ready";
+    }, { interval: 1, timeout: 500 });
+    expect(result).toBe("ready");
+    expect(maxInFlight).toBe(1);
+    expect(attempts).toBe(2);
+    const finished = Date.now();
+    await delay(10);
+    expect(Date.now()).toBe(finished);
+  });
+
+  test.for(["exception", "timeout"] as const)("fake-clock polling stops after %s", async (ending) => {
+    vi.useFakeTimers({ now: 0 });
+    const pending = vi.waitUntil(() => new Promise((_, reject) => {
+      if (ending === "exception") setTimeout(() => reject(new Error("broken")), 3);
+    }), { interval: 1, timeout: ending === "timeout" ? 25 : 500 });
+    await expect(pending).rejects.toThrow(ending === "timeout" ? "Timed out" : "broken");
+    const finished = Date.now();
+    await delay(10);
+    expect(Date.now()).toBe(finished);
   });
 
   test("expect.poll keeps its own deadline on fake timers", async () => {

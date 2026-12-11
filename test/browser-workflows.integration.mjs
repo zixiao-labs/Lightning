@@ -70,6 +70,39 @@ test("Chromium coverage reports executed project JavaScript", { timeout: 30000 }
   assert.ok(Object.values(source.f).some((hits) => hits > 0), "executed source has function hits");
 });
 
+test("Browser Mode loads specs with literal '+' and '@' in the path", { timeout: 30000 }, async (t) => {
+  const dir = await temporaryFixture(t);
+  const name = "math+@utils.spec.ts";
+  await writeFile(path.join(dir, name), `
+    import { test, expect } from "vitest";
+    import { value } from "./value";
+    test("loads the actual TypeScript spec", () => {
+      const expected: number = 1;
+      expect(value()).toBe(expected);
+    });
+  `);
+  const run = start(["run", "--root", dir, "--reporter", "json", name]);
+  t.after(() => { if (run.child.exitCode === null) run.child.kill("SIGKILL"); });
+  assert.equal((await finish(run)).code, 0, run.output());
+  const { files } = JSON.parse(run.output());
+  assert.deepEqual(files.map((file) => [path.basename(file.filepath), file.results[0].state]), [[name, "pass"]]);
+});
+
+test("Browser Mode does not mistake a percent-encoded filename for a spec with a fragment delimiter", { timeout: 30000 }, async (t) => {
+  const dir = await temporaryFixture(t);
+  const name = "value#extra.spec.ts";
+  await writeFile(path.join(dir, name), 'import { test } from "vitest"; test("real spec", () => {});');
+  await writeFile(path.join(dir, "value%23extra.spec.ts"), 'import { test } from "vitest"; test("different spec", () => {});');
+  const run = start(["run", "--root", dir, "--reporter", "json", name]);
+  t.after(() => { if (run.child.exitCode === null) run.child.kill("SIGKILL"); });
+  assert.equal((await finish(run)).code, 1, run.output());
+  const { files } = JSON.parse(run.output());
+  assert.equal(files.length, 1);
+  assert.equal(path.basename(files[0].filepath), name);
+  assert.deepEqual(files[0].results, []);
+  assert.match(files[0].error.message, /Nasti 3\.1 does not support/);
+});
+
 test("Firefox and WebKit coverage fail explicitly before browser launch", { timeout: 30000 }, async (t) => {
   const dir = await temporaryFixture(t);
   for (const browser of ["firefox", "webkit"]) {
