@@ -343,6 +343,7 @@ const ORIGINAL_TIMERS = {
 let fakeTimersInstalled = false;
 let dateMocked = false;
 let fakeNow = 0;
+let clockShift = 0;
 let timerId = 1;
 const timers = new Map<number, TimerEntry>();
 
@@ -415,11 +416,13 @@ function useRealTimers(): typeof vi {
 
 function runDueTimers(target: number, pending?: Set<number>): void {
   let callbacks = 0;
+  const initialShift = clockShift;
+  const deadline = () => target + (clockShift - initialShift);
   while (true) {
     let next: TimerEntry | undefined;
     for (const timer of timers.values()) {
       if (
-        timer.time <= target &&
+        timer.time <= deadline() &&
         (!pending || pending.has(timer.id)) &&
         (!next || timer.time < next.time)
       ) {
@@ -434,7 +437,7 @@ function runDueTimers(target: number, pending?: Set<number>): void {
     else timers.delete(next.id);
     next.callback(...next.args);
   }
-  if (Number.isFinite(target)) fakeNow = target;
+  if (Number.isFinite(target)) fakeNow = deadline();
 }
 
 function advanceTimersByTime(ms: number): typeof vi {
@@ -468,6 +471,7 @@ function setSystemTime(time: SystemTime): typeof vi {
   if (!Number.isFinite(next)) throw new RangeError("Invalid system time");
   if (fakeTimersInstalled) {
     const delta = next - fakeNow;
+    clockShift += delta;
     for (const timer of timers.values()) timer.time += delta;
   }
   fakeNow = next;
@@ -502,6 +506,11 @@ function wait<T>(callback: () => T | Promise<T>, options: number | WaitOptions, 
       if (settled) return;
       try {
         if (fakeTimersInstalled) advanceTimersByTime(interval);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      try {
         const value = await callback();
         if (settled) return;
         if (!until || value) {

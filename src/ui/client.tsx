@@ -64,7 +64,7 @@ function useWatchView() {
           signal: controller.signal,
         });
         if (response.status === 403) {
-          setConnection("Open the full Test UI URL printed by Lightning to connect.");
+          setConnection("Open the full Test UI URL printed by Lightning, then reload the page to connect.");
           return;
         }
         if (response.status !== 304) {

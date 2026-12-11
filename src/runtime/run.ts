@@ -313,9 +313,13 @@ async function runWithRetry(
   afterEach: Array<Hook["fn"]>,
   repeatIndex: number,
 ): Promise<TestResult> {
-  const retry = Math.max(0, test.retry ?? opts.retry);
+  const retry = test.retry ?? opts.retry;
+  if (!Number.isSafeInteger(retry) || retry < 0) {
+    return { fullName: displayName, state: "fail", durationMs: 0,
+      error: { message: `Invalid retry count: ${retry}` } };
+  }
   const attempts: TestAttempt[] = [];
-  for (let attempt = 0; attempt <= retry; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     const result = await runAttempt(
       test,
       displayName,
@@ -339,7 +343,6 @@ async function runWithRetry(
       };
     }
   }
-  throw new Error(`Invalid retry count: ${retry}`);
 }
 
 async function runAttempt(

@@ -6,14 +6,17 @@ import { normalizePath } from "./path-utils.ts";
 export function filterFiles(files: string[], filters: string[]): string[] {
   if (filters.length === 0) return files;
   const needles = filters.map(normalizePath);
-  return files.filter((file) => needles.some((needle) => file.includes(needle)));
+  return files.filter((file) => {
+    const candidate = normalizePath(file);
+    return needles.some((needle) => candidate.includes(needle));
+  });
 }
 
 export async function discover(config: ResolvedLightningConfig, filters: string[], include = config.include) {
   const files = await glob(include, {
     cwd: config.root, ignore: config.exclude, absolute: true, dot: false, followSymbolicLinks: false,
   });
-  return filterFiles(files.map(normalizePath).sort(), filters);
+  return filterFiles(files.sort(), filters);
 }
 
 export async function discoverRuntime(config: ResolvedLightningConfig, filters: string[]) {

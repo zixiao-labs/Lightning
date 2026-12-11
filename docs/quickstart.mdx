@@ -32,9 +32,11 @@ pnpm exec lightning run sum.test.ts
 pnpm exec lightning watch
 ```
 
-Use `run` in CI. Without a subcommand or an explicit `--watch` or `--no-watch`
-flag, Lightning watches when standard input is a terminal (TTY) and runs once
-otherwise.
+Use `run --no-ui` in CI if your config enables `test.ui`, or set `test.ui: false`
+in your CI config. Without a subcommand or an explicit `--watch` or `--no-watch`
+flag, Lightning watches when standard input is a terminal (TTY) outside CI or
+when `test.ui: true`, even without a TTY. The explicit `run` subcommand always
+runs once and rejects an enabled UI. `--last-failed` also runs once by default.
 
 ## Choose where tests run
 

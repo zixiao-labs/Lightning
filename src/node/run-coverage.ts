@@ -3,15 +3,44 @@ import { createIstanbulCoverageReport } from "../coverage/istanbul.ts";
 import type { FileResult, ResolvedLightningConfig } from "../types.ts";
 import { reportCoverage } from "./test-server.ts";
 
-export async function coverageFailure(config: ResolvedLightningConfig, files: FileResult[]): Promise<FileResult | undefined> {
-  if (!config.coverage.enabled) return;
-  const report = config.coverage.provider === "istanbul"
-    ? await createIstanbulCoverageReport(config, files.map((file) => file.istanbulCoverage ?? {}))
-    : await reportCoverage(config, files.flatMap((file) => file.coverage ?? []));
-  if (report.thresholdErrors.length) {
-    return { filepath: path.join(config.root, "coverage"), results: [], durationMs: 0,
+export async function reportRunCoverage(config: ResolvedLightningConfig, files: FileResult[], projectFiles: number) {
+  if (!config.coverage.enabled) return { complete: false };
+  const { thresholds: _thresholds, ...coverage } = config.coverage;
+  const istanbul = coverage.provider === "istanbul";
+  const expected = projectFiles * (config.browser.enabled ? config.browser.instances.length : 1);
+  const complete = files.length === expected && files.every((file) =>
+    !file.error && !file.partial && (istanbul ? file.istanbulCoverage : file.coverage) !== undefined);
+  const reportConfig = complete ? config : { ...config, coverage };
+  const report = istanbul
+    ? await createIstanbulCoverageReport(reportConfig, files.map((file) => file.istanbulCoverage ?? {}))
+    : await reportCoverage(reportConfig, files.flatMap((file) => file.coverage ?? []));
+  const failure: FileResult | undefined = report.thresholdErrors.length
+    ? { filepath: path.resolve(config.root, coverage.reportsDirectory), results: [], durationMs: 0,
       error: { message: report.thresholdErrors.join("\n") },
       ...(config.projectName ? { projectName: config.projectName } : {}),
-    };
+    } : undefined;
+  return { complete, failure };
+}
+
+export function checkCoverageOutputConflicts(configs: ResolvedLightningConfig[]): void {
+  const owners = new Map<string, string>();
+  for (const config of configs) {
+    if (!config.coverage.enabled) continue;
+    const name = config.projectName ?? config.root;
+    const dir = path.resolve(config.root, config.coverage.reportsDirectory);
+    const targets = new Set(config.coverage.reporter.flatMap((reporter) => {
+      if (reporter === "json") return ["coverage-final.json"];
+      if (reporter === "lcov") return ["lcov.info", path.join("lcov-report", "index.html")];
+      if (reporter === "html") return ["index.html"];
+      return [];
+    }));
+    for (const target of targets) {
+      const output = path.join(dir, target);
+      const owner = owners.get(output);
+      if (owner !== undefined) {
+        throw new Error(`Coverage report path conflict: projects '${owner}' and '${name}' both write ${output}. Set distinct coverage.reportsDirectory values.`);
+      }
+      owners.set(output, name);
+    }
   }
 }

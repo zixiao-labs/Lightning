@@ -161,7 +161,10 @@ Providers are `v8` and `istanbul`. V8 maps evaluated JavaScript ranges and its
 metrics are not identical to AST instrumentation. Istanbul instruments original
 JS/TS/JSX source. Browser V8 coverage requires Chromium; use Istanbul for
 Firefox/WebKit or when instrumentation-level metrics are required. Threshold
-failures return a non-zero exit status.
+failures return a non-zero exit status. A partial rerun can still emit coverage,
+but it does not replace the project's last full threshold verdict in watch mode.
+Set distinct `coverage.reportsDirectory` paths for watch projects that would
+otherwise write the same coverage report.
 
 ## Type tests and reports
 

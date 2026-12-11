@@ -223,6 +223,7 @@ const VALID_BROWSER_PROVIDERS: readonly BrowserProviderName[] = [
 function resolveBrowser(
   fileBrowser: BrowserOptions | undefined,
   overrides: ConfigOverrides,
+  requireMatch: boolean,
 ): ResolvedLightningConfig["browser"] {
   const enabled = overrides.browser ?? fileBrowser?.enabled ?? false;
   const provider = fileBrowser?.provider ?? "playwright";
@@ -262,7 +263,7 @@ function resolveBrowser(
     const headless = overrides.headed ? false : setup.headless ?? fileBrowser?.headless ?? true;
     return { browser, name, headless, ...(viewport ? { viewport } : {}) };
   }).filter(({ browser }) => !requested || requested.includes(browser));
-  if (!instances.length) throw new Error("No configured browser instances match --browser-name.");
+  if (!instances.length && requireMatch) throw new Error("No configured browser instances match --browser-name.");
   const trace = fileBrowser?.traceView === true ? "on"
     : fileBrowser?.traceView === false ? "off" : fileBrowser?.traceView ?? "off";
   if (trace !== "off" && trace !== "on" && trace !== "failure-only") {
@@ -372,11 +373,17 @@ function normalizeReporters(reporters: ReporterConfig[] | undefined): ReporterCo
   return reporters && reporters.length > 0 ? reporters : ["default"];
 }
 
+function projectLabel(config: LightningConfig, project?: ProjectConfig, index?: number) {
+  return displayName(project?.test?.name) ?? project?.name ?? displayName(config.test?.name)
+    ?? (index === undefined ? undefined : `project-${index + 1}`);
+}
+
 function resolveOne(
   loaded: LoadedConfig,
   overrides: ConfigOverrides,
   project: ProjectConfig | undefined,
   projectIndex: number | undefined,
+  runnable = true,
 ): ResolvedLightningConfig {
   const fileConfig = loaded.config;
   const fileTest = mergeTestOptions(fileConfig.test, project?.test);
@@ -416,7 +423,7 @@ function resolveOne(
   const pool = resolvePool(overrides.pool ?? fileTest.pool);
   const tsconfig = overrides.tsconfig ?? fileTest.typecheck?.tsconfig;
   const outputFile = overrides.outputFile ?? fileTest.outputFile;
-  const projectName = displayName(project?.test?.name) ?? project?.name ?? displayName(fileTest.name);
+  const projectName = projectLabel(fileConfig, project, projectIndex);
   const nastiPlugins = [
     createCompatibilityPlugin(),
     createMockTransformPlugin(),
@@ -454,7 +461,7 @@ function resolveOne(
     updateSnapshots: overrides.update ?? fileTest.update ?? false,
     snapshotDir: fileTest.snapshotDir ?? "__snapshots__",
     environment: resolveEnvironment(overrides.environment ?? fileTest.environment),
-    browser: resolveBrowser(fileTest.browser, overrides),
+    browser: resolveBrowser(fileTest.browser, overrides, runnable),
     coverage,
     ...(shard ? { shard } : {}),
     ...(projectName ? { projectName } : {}),
@@ -471,9 +478,6 @@ function resolveOne(
   if (namePattern) resolved.testNamePattern = namePattern;
   if (coverage.enabled && coverage.provider === "istanbul") {
     resolved.nasti.plugins = [createIstanbulCoveragePlugin(resolved), ...(resolved.nasti.plugins ?? [])];
-  }
-  if (projectIndex !== undefined && !resolved.projectName) {
-    resolved.projectName = `project-${projectIndex + 1}`;
   }
   return resolved;
 }
@@ -539,21 +543,28 @@ async function resolveEntries(
   overrides: ConfigOverrides,
 ): Promise<Array<{ config: ResolvedLightningConfig; overrides: ConfigOverrides }>> {
   const projects = await expandProjects(loaded);
-  const entries = projects ? projects.map((project, index) => ({
-    config: resolveOne({ cwd: loaded.cwd, config: {} }, overrides, project, index),
-    overrides: { ...overrides, projectIndex: index },
-  })) : [{ config: resolveOne(loaded, overrides, undefined, undefined), overrides }];
+  const base = projects ? { cwd: loaded.cwd, config: {} } : loaded;
+  const candidates = (projects ?? [undefined]).map((project, index) => ({
+    project, index, name: projectLabel(base.config, project, projects ? index : undefined),
+  }));
+  let selected = candidates;
   if (overrides.projectIndex !== undefined) {
-    const selected = entries[overrides.projectIndex];
-    if (!selected) throw new Error(`Project index out of range: ${overrides.projectIndex}`);
-    return [selected];
+    const entry = candidates[overrides.projectIndex];
+    if (!entry) throw new Error(`Project index out of range: ${overrides.projectIndex}`);
+    selected = [entry];
+  } else {
+    const names = candidates.map(({ name }) => name).filter(Boolean);
+    if (new Set(names).size !== names.length) throw new Error("Project names must be unique.");
+    const project = overrides.project;
+    if (project) {
+      selected = candidates.filter(({ name }) => name === project || name?.startsWith(`${project} (`));
+      if (!selected.length) throw new Error(`Unknown project: ${project}`);
+    }
   }
-  const names = entries.map((entry) => entry.config.projectName).filter(Boolean);
-  if (new Set(names).size !== names.length) throw new Error("Project names must be unique.");
-  if (!overrides.project) return entries;
-  const selected = entries.filter((entry) => entry.config.projectName === overrides.project || entry.config.projectName?.startsWith(`${overrides.project} (`));
-  if (!selected.length) throw new Error(`Unknown project: ${overrides.project}`);
-  return selected;
+  return selected.map(({ project, index }) => ({
+    config: resolveOne(base, overrides, project, projects ? index : undefined),
+    overrides: projects ? { ...overrides, projectIndex: index } : overrides,
+  }));
 }
 
 export async function resolveLightningConfigs(overrides: ConfigOverrides = {}) {
@@ -567,8 +578,13 @@ export async function resolveLightningConfig(overrides: ConfigOverrides = {}): P
 /** Root settings and project entries come from the same evaluation of the config. */
 export async function resolveWorkspace(overrides: ConfigOverrides = {}) {
   const loaded = await loadConfig(overrides);
+  const entries = await resolveEntries(loaded, overrides);
   return {
-    rootConfig: resolveOne(loaded, overrides, undefined, undefined),
-    entries: await resolveEntries(loaded, overrides),
+    // A workspace root supplies reporter/UI settings; only runnable projects
+    // need to have an instance of the requested browser.
+    rootConfig: entries[0]?.overrides.projectIndex === undefined
+      ? entries[0]!.config
+      : resolveOne(loaded, overrides, undefined, undefined, false),
+    entries,
   };
 }

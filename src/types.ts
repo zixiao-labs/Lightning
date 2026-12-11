@@ -210,6 +210,8 @@ export interface FileResult {
   /** Absolute path to the spec file. */
   filepath: string;
   results: TestResult[];
+  /** Only a focused or name-filtered subset of this file's tests could run. */
+  partial?: boolean;
   /** Errors that escaped test/hook promises; these always fail the file. */
   unhandledErrors?: TestError[];
   /** A collection/import-time error (file failed before any test ran). */

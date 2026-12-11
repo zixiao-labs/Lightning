@@ -10,8 +10,9 @@ import { detectGlobalOnly } from "./only.ts";
 import { discoverRuntime, filterFiles } from "./discover.ts";
 import { applyShard } from "./sharding.ts";
 import { normalizePath } from "./path-utils.ts";
-import { coverageFailure } from "./run-coverage.ts";
-import { createWatchProject } from "./watch-project.ts";
+import { checkCoverageOutputConflicts, reportRunCoverage } from "./run-coverage.ts";
+import { createWatchProject, type WatchProject } from "./watch-project.ts";
+import { realClearTimeout, realSetTimeout } from "../utils/real-timers.ts";
 
 interface Target {
   id: string;
@@ -19,9 +20,15 @@ interface Target {
   pending: Set<string>;
 }
 
+interface ProjectState {
+  runner: WatchProject;
+  targets: Map<string, Target>;
+  coverageFailure: FileResult | undefined;
+}
+
 const stripCoverage = ({ coverage: _v8, istanbulCoverage: _istanbul, ...file }: FileResult) => file;
 const errorInfo = ({ message, stack }: TestError) => ({ message, ...(stack ? { stack } : {}) });
-const instanceNames = (config: Awaited<ReturnType<typeof createWatchProject>>["config"]) =>
+const instanceNames = (config: WatchProject["config"]) =>
   config.browser.enabled ? config.browser.instances.map(({ name }) => name) : [""];
 
 export interface WatchOptions {
@@ -35,14 +42,16 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   if (entries.some(({ config }) => config.typecheck.enabled)) {
     throw new Error("Type tests are run-only; use lightning run --typecheck.");
   }
+  checkCoverageOutputConflicts(entries.map(({ config }) => config));
   const abort = new AbortController();
   const { signal } = abort;
-  const projects: { runner: Awaited<ReturnType<typeof createWatchProject>>; targets: Map<string, Target> }[] = [];
+  const projects: ProjectState[] = [];
+  let ready = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let active: Promise<void> | undefined;
   let ui: { close(): Promise<void> } | undefined;
   let requestAll = true;
-  let update = false;
+  let snapshotScopes: string[][] = [];
   let requests = new Set<string>();
   let filenameFilters = fileFilters;
   let namePattern: RegExp | null | undefined;
@@ -55,8 +64,15 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   let errors: string[] = [];
   const browserOnly = entries.every(({ config }) => config.browser.enabled);
 
+  function coverageFailures() {
+    return projects.flatMap(({ coverageFailure }) => coverageFailure ? [coverageFailure] : []);
+  }
+
   function lastResults() {
-    return projects.flatMap(({ targets }) => [...targets.values()].flatMap((target) => [...target.results.values()]));
+    return [
+      ...projects.flatMap(({ targets }) => [...targets.values()].flatMap((target) => [...target.results.values()])),
+      ...coverageFailures(),
+    ];
   }
 
   function view(): WatchView {
@@ -87,10 +103,13 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       }
     }
     return { revision, title: path.basename(rootConfig.root), running, completed, scheduled,
-      summary: createRunSummary(lastResults(), duration), errors, files };
+      summary: createRunSummary(lastResults(), duration),
+      errors: [...errors, ...coverageFailures().flatMap(({ error, projectName }) =>
+        error ? [`${projectName ? `[${projectName}] ` : ""}${error.message}`] : [])],
+      files };
   }
 
-  function request(action: RunRequest): boolean {
+  function request(action: RunRequest, fromTerminal = false): boolean {
     if (signal.aborted) return false;
     if (action.kind === "file") {
       const exists = projects.some(({ targets }) => [...targets.values()].some(({ id }) => id === action.target));
@@ -100,10 +119,14 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       for (const { targets } of projects) for (const target of targets.values()) {
         if ([...target.results.values()].some(fileFailed)) requests.add(target.id);
       }
-      if (!requests.size) return true;
+      if (!requests.size) {
+        if (fromTerminal) process.stdout.write("No failed tests — nothing to rerun.\n");
+        return true;
+      }
+    } else if (action.kind === "snapshots") {
+      snapshotScopes.push(filenameFilters);
     } else {
       requestAll = true;
-      update ||= action.kind === "snapshots";
     }
     drain();
     return true;
@@ -111,23 +134,26 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
 
   function changed() {
     if (signal.aborted) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => { timer = undefined; drain(); }, 100);
+    if (timer) realClearTimeout(timer);
+    timer = realSetTimeout(() => { timer = undefined; drain(); }, 100);
   }
 
   async function run() {
     const all = requestAll;
     const selected = requests;
-    const updateSnapshots = update;
+    const snapshotFilters = snapshotScopes;
     const pattern = namePattern;
     const filters = filenameFilters;
-    requestAll = update = false;
+    requestAll = false;
+    snapshotScopes = [];
     requests = new Set();
-    const plans = await Promise.all(projects.map(async ({ runner, targets }) => {
+    const plans = await Promise.all(projects.map(async (project) => {
+      const { runner, targets } = project;
       const { config, graph, dirty } = runner;
       const changed = [...dirty];
       dirty.clear();
-      const discovered = new Set(applyShard(await discoverRuntime(config, fileFilters), config.shard));
+      const allFiles = await discoverRuntime(config, []);
+      const discovered = new Set(applyShard(filterFiles(allFiles, fileFilters), config.shard));
       const affected = new Set(changed.flatMap((file) => graph.getAffectedTestFiles(file, discovered)));
       for (const file of targets.keys()) {
         if (!discovered.has(file)) {
@@ -142,9 +168,10 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
         }
       }
       const visible = new Set(filterFiles([...discovered], filters));
+      const snapshotFiles = new Set(snapshotFilters.flatMap((scope) => filterFiles([...discovered], scope)));
       const files = [...discovered].filter((file) =>
-        selected.has(targets.get(file)!.id) || (visible.has(file) && (all || affected.has(file))));
-      return { runner, targets, visible, files, changed };
+        snapshotFiles.has(file) || selected.has(targets.get(file)!.id) || (visible.has(file) && (all || affected.has(file))));
+      return { project, runner, targets, visible, files, changed, snapshotFiles, projectFiles: allFiles.length };
     }));
     if (signal.aborted) return;
     revision++;
@@ -164,15 +191,15 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       const hasGlobalOnly = await detectGlobalOnly(plans.flatMap(({ visible, files }) => [...new Set([...visible, ...files])]));
       await reporter.onStart(scheduled, rootConfig.root);
       const results: FileResult[] = [];
-      for (const { runner, targets, files, changed } of plans) {
+      for (const { project, runner, targets, files, changed, snapshotFiles, projectFiles } of plans) {
         if (signal.aborted) return;
         if (!files.length) continue;
         const { testNamePattern: configuredPattern, ...base } = runner.config;
         const effectivePattern = pattern === undefined ? configuredPattern : pattern;
-        const config = { ...base, updateSnapshots: base.updateSnapshots || updateSnapshots,
+        const config = { ...base,
           ...(effectivePattern ? { testNamePattern: effectivePattern } : {}),
         };
-        const fileResults = await runner.run(config, files, changed, hasGlobalOnly, signal, async (result) => {
+        async function onFileDone(result: FileResult) {
           const target = targets.get(result.filepath)!;
           const instance = result.browserInstance ?? "";
           target.results.set(instance, stripCoverage(result));
@@ -181,16 +208,26 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
           completed++;
           revision++;
           await reporter.onFileDone(result);
-        });
+        }
+        const fileResults: FileResult[] = [];
+        const updateFiles = base.updateSnapshots ? files : files.filter((file) => snapshotFiles.has(file));
+        const normalFiles = base.updateSnapshots ? [] : files.filter((file) => !snapshotFiles.has(file));
+        for (const [batch, updateSnapshots] of [[normalFiles, false], [updateFiles, true]] as const) {
+          if (signal.aborted) return;
+          if (batch.length) fileResults.push(...await runner.run(
+            { ...config, updateSnapshots }, batch, changed, hasGlobalOnly, signal, onFileDone,
+          ));
+        }
         if (signal.aborted) return;
         results.push(...fileResults);
-        const failure = await coverageFailure(config, fileResults);
-        if (failure) {
-          results.push(failure);
-          errors.push(failure.error!.message);
-          await reporter.onFileDone(failure);
-        }
+        const { complete, failure } = await reportRunCoverage(config, fileResults, projectFiles);
+        if (signal.aborted) return;
+        if (complete) project.coverageFailure = failure;
         revision++;
+      }
+      for (const failure of coverageFailures()) {
+        results.push(failure);
+        await reporter.onFileDone(failure);
       }
       duration = performance.now() - start;
       await reporter.onFinished(results, createRunSummary(results, duration));
@@ -203,7 +240,8 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   }
 
   function drain() {
-    if (signal.aborted || active || (!requestAll && !requests.size && !projects.some(({ runner }) => runner.dirty.size))) return;
+    if (!ready || signal.aborted || active
+      || (!requestAll && !snapshotScopes.length && !requests.size && !projects.some(({ runner }) => runner.dirty.size))) return;
     active = run().catch((error) => {
       if (!signal.aborted) {
         errors.push(error instanceof Error ? error.message : String(error));
@@ -245,7 +283,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     if (prompt) return;
     if (str === "q" || (key?.ctrl && key.name === "c") || key?.name === "escape") return stop();
     if (str === "u") request({ kind: "snapshots" });
-    if (str === "f") request({ kind: "failed" });
+    if (str === "f") request({ kind: "failed" }, true);
     if (str === "a" || key?.name === "return") namePattern = undefined;
     if (str === "a" || str === "r" || key?.name === "return") request({ kind: "all" });
     if (str === "t" || str === "p") question(str);
@@ -255,7 +293,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   try {
     for (const { config } of entries) {
       if (signal.aborted) return;
-      projects.push({ runner: await createWatchProject(config, changed), targets: new Map() });
+      projects.push({ runner: await createWatchProject(config, changed), targets: new Map(), coverageFailure: undefined });
     }
     if (rootConfig.ui && !signal.aborted) {
       const { startTestUI } = await import("../ui/server.ts");
@@ -268,13 +306,12 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       input.resume();
       process.stdout.write("Watch shortcuts: a all / r rerun / f failed / t test name / p filename / u snapshots / q quit\n");
     }
+    ready = true;
     drain();
     await done;
   } finally {
     stop();
-    if (timer) clearTimeout(timer);
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
+    if (timer) realClearTimeout(timer);
     input.off("keypress", keypress);
     prompt?.close();
     if (input.isTTY) {
@@ -282,11 +319,39 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       if (!wasFlowing) input.pause();
     }
     try {
-      await active;
+      await closeWatch(active, () => Promise.all([ui?.close(), ...projects.map(({ runner }) => runner.close())]));
     } finally {
-      await Promise.all([ui?.close(), ...projects.map(({ runner }) => runner.close())]);
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
     }
     process.exitCode = errors.length || lastResults().some(fileFailed) ? 1 : 0;
     process.stdout.write(browserOnly ? "\n⚡️ Lightning browser watch stopped\n" : "\n⚡️ Lightning watch stopped\n");
+  }
+}
+
+async function closeWatch(active: Promise<void> | undefined, close: () => Promise<unknown>) {
+  // Node module evaluation cannot be interrupted in-process. Give the active
+  // run a chance to clean up before closing servers, but bound both phases.
+  async function finished(work: Promise<unknown>, timeout: number) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work.then(() => true),
+        new Promise<false>((resolve) => { timer = realSetTimeout(() => resolve(false), timeout); }),
+      ]);
+    } finally {
+      if (timer) realClearTimeout(timer);
+    }
+  }
+  let drained = false;
+  let closed = false;
+  try {
+    drained = !active || await finished(active, 2_000);
+  } finally {
+    closed = await finished(close(), 1_000);
+  }
+  if (!drained || !closed) {
+    process.stderr.write("[lightning] Watch shutdown timed out; stopping the process.\n");
+    process.exit(1);
   }
 }

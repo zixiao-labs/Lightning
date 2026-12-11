@@ -9,8 +9,8 @@ import {
   resolveWorkspace,
   type ConfigOverrides,
 } from "../config/resolve.ts";
-import { coverageFailure } from "./run-coverage.ts";
-import { discover, discoverRuntime } from "./discover.ts";
+import { reportRunCoverage } from "./run-coverage.ts";
+import { discover, discoverRuntime, filterFiles } from "./discover.ts";
 import { loadFailureHistory } from "./last-failed.ts";
 import { createReporterManager, type ReporterManager } from "../reporters/index.ts";
 import { createRunSummary, fileFailed } from "../reporters/summary.ts";
@@ -31,6 +31,7 @@ async function runSingleConfig(
   overrides: ConfigOverrides,
   files: string[],
   typeFiles: string[],
+  projectFiles: number,
   hasGlobalOnly: boolean,
   reporter: ReporterManager,
 ): Promise<FileResult[]> {
@@ -41,9 +42,8 @@ async function runSingleConfig(
     : await runFilesInPool({ config, overrides, files, hasGlobalOnly, onFileDone });
   const typeResults = await runTypechecks(typeFiles, config, config.typecheck);
   for (const file of typeResults) await onFileDone(file);
+  const { failure } = await reportRunCoverage(config, fileResults, projectFiles);
   fileResults.push(...typeResults);
-
-  const failure = await coverageFailure(config, fileResults);
   if (failure) {
     fileResults.push(failure);
     await onFileDone(failure);
@@ -58,30 +58,42 @@ export async function runTests(
   workspace?: Awaited<ReturnType<typeof resolveWorkspace>>,
 ): Promise<RunResult> {
   const { entries, rootConfig } = workspace ?? await resolveWorkspace(overrides);
-  if (rootConfig.ui) throw new Error("Test UI requires watch mode. Use lightning --ui or lightning watch --ui.");
+  if (rootConfig.ui && (!overrides.lastFailed || overrides.ui === true)) {
+    throw new Error("Test UI requires watch mode. Use lightning --ui or lightning watch --ui.");
+  }
   const reporter = await createReporterManager(rootConfig);
-  const history = await loadFailureHistory(rootConfig.root);
-  const discovered = await Promise.all(entries.map(async (entry) => ({
-    ...entry,
-    files: await discoverRuntime(entry.config, fileFilters),
-    typeFiles: entry.config.typecheck.enabled ? await discover(entry.config, fileFilters, TYPECHECK_INCLUDE) : [],
-  })));
-  const plans = discovered.map((entry) => {
-    const select = (files: string[]) => applyShard(overrides.lastFailed ? history.select(entry.config, files) : files, entry.config.shard);
-    return { ...entry, files: select(entry.files), typeFiles: select(entry.typeFiles) };
+  const history = await loadFailureHistory(rootConfig.root).catch((error) => {
+    if (overrides.lastFailed) throw error;
+    console.warn(`[lightning] ${error.message}; continuing without failure history.`);
+    return undefined;
   });
-  const hasGlobalOnly = await detectGlobalOnly(
-    (overrides.lastFailed ? discovered : plans).flatMap((plan) => plan.files));
+  const shards = await Promise.all(entries.map(async (entry) => {
+    const allFiles = await discoverRuntime(entry.config, []);
+    return {
+      ...entry,
+      projectFiles: allFiles.length,
+      files: applyShard(filterFiles(allFiles, fileFilters), entry.config.shard),
+      typeFiles: entry.config.typecheck.enabled
+        ? applyShard(await discover(entry.config, fileFilters, TYPECHECK_INCLUDE), entry.config.shard)
+        : [],
+    };
+  }));
+  const hasGlobalOnly = await detectGlobalOnly(shards.flatMap((plan) => plan.files));
+  const plans = overrides.lastFailed && history ? shards.map((entry) => ({
+    ...entry,
+    files: history.select(entry.config, entry.files),
+    typeFiles: history.select(entry.config, entry.typeFiles, true),
+  })) : shards;
   await reporter.onStart(plans.reduce((count, plan) => count + plan.files.length * (plan.config.browser.enabled ? plan.config.browser.instances.length : 1) + plan.typeFiles.length, 0), rootConfig.root);
   const start = performance.now();
   const files: FileResult[] = [];
   for (const plan of plans) {
-    const results = await runSingleConfig(plan.config, plan.overrides, plan.files, plan.typeFiles, hasGlobalOnly, reporter);
-    history.record(plan.config, results, new Set([...plan.files, ...plan.typeFiles]), hasGlobalOnly);
+    const results = await runSingleConfig(plan.config, plan.overrides, plan.files, plan.typeFiles, plan.projectFiles, hasGlobalOnly, reporter);
+    history?.record(plan.config, results, new Set([...plan.files, ...plan.typeFiles]));
     files.push(...results);
   }
   const summary = createRunSummary(files, performance.now() - start);
-  await history.save();
+  await history?.save();
   await reporter.onFinished(files, summary);
   return { summary, files };
 }

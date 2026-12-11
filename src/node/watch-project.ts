@@ -8,6 +8,7 @@ import { runTestFile } from "../runtime/file-runner.ts";
 import { DependencyGraph, createDepTrackerPlugin } from "./dep-graph.ts";
 import { normalizePath } from "./path-utils.ts";
 import { createTestServer } from "./test-server.ts";
+import { errorFileResult } from "./pool.ts";
 
 export async function createWatchProject(config: ResolvedLightningConfig, onChange: () => void) {
   const graph = new DependencyGraph();
@@ -73,7 +74,10 @@ export async function createWatchProject(config: ResolvedLightningConfig, onChan
       const results: FileResult[] = [];
       for (const file of files) {
         if (signal.aborted) break;
-        const result = await runTestFile({ config: effective, file, server, hasGlobalOnly });
+        const result = await runTestFile({ config: effective, file, server, hasGlobalOnly }).catch((error) => ({
+          ...errorFileResult(file, error),
+          ...(effective.projectName ? { projectName: effective.projectName } : {}),
+        }));
         if (signal.aborted) break;
         results.push(result);
         await onFileDone(result);
@@ -83,3 +87,5 @@ export async function createWatchProject(config: ResolvedLightningConfig, onChan
     close: server.close,
   };
 }
+
+export type WatchProject = Awaited<ReturnType<typeof createWatchProject>>;

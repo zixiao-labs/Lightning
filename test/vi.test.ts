@@ -81,6 +81,27 @@ describe("vi runtime", () => {
     expect(callback).toHaveBeenCalledTimes(2);
   });
 
+  test.for([10_000, -10_000])("advancing preserves elapsed timer delays when a callback sets time to %i", (time) => {
+    vi.useFakeTimers({ now: 100 });
+    const calls: number[] = [];
+    setTimeout(() => vi.setSystemTime(time), 10);
+    setTimeout(() => calls.push(Date.now()), 17);
+    setTimeout(() => calls.push(Date.now()), 25);
+    vi.advanceTimersByTime(20);
+    expect(calls).toEqual([time + 7]);
+    expect(Date.now()).toBe(time + 10);
+    vi.advanceTimersByTime(5);
+    expect(calls).toEqual([time + 7, time + 15]);
+  });
+
+  test("waitFor rejects an exception from a timer instead of retrying the callback", async () => {
+    vi.useFakeTimers({ now: 0 });
+    setTimeout(() => { throw new Error("timer failed"); }, 1);
+    const callback = vi.fn(() => "ready");
+    await expect(vi.waitFor(callback, { interval: 1 })).rejects.toThrow("timer failed");
+    expect(callback).toHaveBeenCalledTimes(0);
+  });
+
   test("waitFor retries errors and waitUntil polls truthy values with fake timers", async () => {
     vi.useFakeTimers({ now: 0 });
     let ready = false;

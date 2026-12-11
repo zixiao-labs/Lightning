@@ -155,10 +155,15 @@ function toOverrides(flags: CliFlags): ConfigOverrides {
 async function run(filters: string[], flags: CliFlags, mode: "auto" | "run" | "watch" | "bench"): Promise<void> {
   try {
     const overrides = toOverrides(flags);
+    if (flags.lastFailed) {
+      if (mode === "watch" || flags.watch === true || flags.ui === true) {
+        throw new Error("--last-failed is run-only and cannot be combined with watch mode or --ui.");
+      }
+      overrides.ui = false;
+    }
     const workspace = mode === "bench" ? undefined : await resolveWorkspace(overrides);
-    if (workspace && (mode === "watch" || (mode === "auto" && (flags.watch
-      ?? (workspace.rootConfig.ui || Boolean(!flags.lastFailed && process.stdin.isTTY && !process.env.CI)))))) {
-      if (flags.lastFailed) throw new Error("--last-failed is run-only; use the failed-files action in watch mode.");
+    if (workspace && (mode === "watch" || (mode === "auto" && !flags.lastFailed
+      && (flags.watch ?? (workspace.rootConfig.ui || Boolean(process.stdin.isTTY && !process.env.CI)))))) {
       await watchTests({ workspace, fileFilters: filters, clearScreen: flags.clearScreen ?? true });
       return;
     }

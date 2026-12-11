@@ -162,6 +162,7 @@ async function main() {
       durationMs: performance.now() - start,
       durationBreakdown,
       results: safeResults(results),
+      partial: collected.hasOnly || cfg.hasGlobalOnly || Boolean(cfg.namePattern),
       ...(cfg.coverageProvider === "istanbul" ? { istanbulCoverage: runner.finishIstanbulCoverage() } : {}),
       ...(snapshot ? { snapshot } : {}),
     });

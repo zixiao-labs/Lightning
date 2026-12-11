@@ -32,6 +32,7 @@ export interface BrowserResultMessage {
   durationMs: number;
   durationBreakdown?: DurationBreakdown;
   results?: TestResult[];
+  partial?: boolean;
   error?: { message: string; stack?: string };
   snapshot?: { data: Record<string, string>; dirty: boolean };
   istanbulCoverage?: Record<string, unknown>;

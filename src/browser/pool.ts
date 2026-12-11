@@ -96,7 +96,7 @@ function coverageScripts(entries: Awaited<ReturnType<PlaywrightPage["coverage"][
 }
 
 function specUrl(root: string, file: string): string {
-  return "/" + normalizePath(path.relative(root, file));
+  return "/" + path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/");
 }
 
 function toError(value: unknown): TestError {
@@ -298,6 +298,7 @@ async function runFileInBrowser(
     result = {
       filepath: file,
       results: rewriteResultOrigins(message.results ?? [], origin, config.root),
+      ...(message.partial ? { partial: true } : {}),
       ...(message.error
         ? { error: rewriteErrorOrigin(message.error, origin, config.root) }
         : {}),
