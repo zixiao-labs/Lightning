@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
-import { themePresets, zixiaoDarkColors } from "@zixiao-labs/ui-kits-react/theme";
+import { contrastRatio, themePresets, zixiaoDarkColors } from "@zixiao-labs/ui-kits-react/theme";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const fixture = new URL("./__fixtures__/browser-workflows/", import.meta.url);
@@ -210,16 +210,41 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
     await listbox.getByRole("option", { name: label, exact: true }).click();
     await listbox.waitFor({ state: "hidden" });
   }
+  async function assertSelectedDurationContrast() {
+    const { foreground, background, scheme } = await page.locator(".files button[aria-current=true]").evaluate((row) => {
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d");
+      function toHex(color) {
+        context.clearRect(0, 0, 1, 1);
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+        const rgb = context.getImageData(0, 0, 1, 1).data.slice(0, 3);
+        return `#${Array.from(rgb, (channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+      }
+      const { zxStyle, zxColorMode } = document.documentElement.dataset;
+      return {
+        foreground: toHex(getComputedStyle(row.querySelector(".time")).color),
+        background: toHex(getComputedStyle(row).backgroundColor),
+        scheme: `${zxStyle}/${zxColorMode}`,
+      };
+    });
+    const ratio = contrastRatio(foreground, background);
+    assert.ok(ratio >= 4.5, `${scheme} selected duration: ${foreground} on ${background} is ${ratio.toFixed(2)}:1`);
+  }
   await choose(status, "Failed");
   await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
   assert.equal(await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).count(), 0);
   await choose(status, "All states");
-  for (const name of ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"]) {
+  const styles = ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"];
+  await choose(mode, "light");
+  await page.locator('html[data-zx-color-mode="light"]').waitFor({ state: "attached" });
+  for (const name of styles) {
     await choose(style, name);
     await page.locator(`html[data-zx-style="${name}"]`).waitFor({ state: "attached" });
     assert.ok(await page.locator("html").evaluate((html) => getComputedStyle(html).getPropertyValue("--zx-surface").trim()));
     const radius = await page.locator(".workspace").evaluate((workspace) => parseFloat(getComputedStyle(workspace).borderTopLeftRadius));
     assert.ok(radius <= 32, `${name} panel must use a container radius, not the button radius`);
+    await assertSelectedDurationContrast();
   }
   await mode.press("Space");
   await listbox.waitFor();
@@ -227,14 +252,21 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.keyboard.press("Enter");
   await listbox.waitFor({ state: "hidden" });
   await page.locator('html[data-zx-color-mode="dark"]').waitFor({ state: "attached" });
+  for (const name of styles) {
+    await choose(style, name);
+    await page.locator(`html[data-zx-style="${name}"]`).waitFor({ state: "attached" });
+    await assertSelectedDurationContrast();
+  }
   for (const { name, primary } of Object.values(themePresets)) {
     await choose(palette, name);
     await page.waitForFunction((primary) =>
       document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, primary.toLowerCase());
+    await assertSelectedDurationContrast();
   }
   await choose(palette, "紫霄 · 优化深色");
   await page.waitForFunction((primary) =>
     document.documentElement.style.getPropertyValue("--zx-accent").toLowerCase() === primary, zixiaoDarkColors.primary);
+  await assertSelectedDurationContrast();
   await palette.press("Space");
   await listbox.waitFor();
   const popup = page.locator(".zx-options-popover").filter({ has: listbox });
