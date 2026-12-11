@@ -195,6 +195,20 @@ check("finished callbacks run per retry and throwing callbacks produce results",
   assert.deepEqual(results.map(result => result.state), ["pass", "fail"]);
 });
 
+check("invalid retry options fail the test without discarding results or suite cleanup", async () => {
+  const steps: string[] = [];
+  const results = await run(() => {
+    beforeAll(() => () => { steps.push("cleanup"); });
+    afterAll(() => { steps.push("afterAll"); });
+    test("first", () => {});
+    test("invalid retries", { retry: 0.5 }, () => { steps.push("should not run"); });
+    test("last", () => {});
+  });
+  assert.deepEqual(results.map(({ state }) => state), ["pass", "fail", "pass"]);
+  assert.match(results[1]?.error?.message ?? "", /Invalid retry count: 0.5/);
+  assert.deepEqual(steps, ["afterAll", "cleanup"]);
+});
+
 check("unawaited assertions fail while awaited assertions pass", async () => {
   const results = await run(() => {
     test("unawaited", () => { expect(Promise.resolve(1)).resolves.toBe(1); });

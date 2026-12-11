@@ -1,5 +1,6 @@
 import type { NastiPlugin } from "@nasti-toolchain/nasti";
 import { when, isWhenChain, resetWhen } from "./when.ts";
+import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
 
 type AnyFunction = (...args: any[]) => any;
 
@@ -340,15 +341,18 @@ const ORIGINAL_TIMERS = {
 };
 
 let fakeTimersInstalled = false;
-let fakeNow = Date.now();
+let dateMocked = false;
+let fakeNow = 0;
+let clockShift = 0;
 let timerId = 1;
 const timers = new Map<number, TimerEntry>();
 
 function useFakeTimers(options: { now?: number | Date } = {}): typeof vi {
   if (fakeTimersInstalled) return vi;
   fakeTimersInstalled = true;
+  clockShift = 0;
   fakeNow =
-    options.now instanceof Date
+    typeof options.now === "object"
       ? options.now.getTime()
       : (options.now ?? Date.now());
 
@@ -375,56 +379,51 @@ function useFakeTimers(options: { now?: number | Date } = {}): typeof vi {
     ...args: unknown[]
   ) => {
     const id = timerId++;
-    const interval = Math.max(0, Number(delay) || 0);
+    const interval = Math.max(1, Number(delay) || 0);
     timers.set(id, { id, time: fakeNow + interval, callback, args, interval });
     return id as unknown as ReturnType<typeof setInterval>;
   }) as typeof setInterval;
   globalThis.clearInterval = globalThis.clearTimeout as typeof clearInterval;
 
-  const OriginalDate = ORIGINAL_TIMERS.Date;
-  class FakeDate extends OriginalDate {
-    constructor(...args: any[]) {
-      if (args.length === 0) super(fakeNow);
-      else if (args.length === 1) super(args[0]);
-      else
-        super(
-          Number(args[0]),
-          Number(args[1]),
-          args[2] === undefined ? 1 : Number(args[2]),
-          args[3] === undefined ? 0 : Number(args[3]),
-          args[4] === undefined ? 0 : Number(args[4]),
-          args[5] === undefined ? 0 : Number(args[5]),
-          args[6] === undefined ? 0 : Number(args[6]),
-        );
-    }
-    static now() {
-      return fakeNow;
-    }
-  }
-  Object.setPrototypeOf(FakeDate, OriginalDate);
-  globalThis.Date = FakeDate as DateConstructor;
+  mockDate();
   return vi;
+}
+
+function mockDate() {
+  if (dateMocked) return;
+  dateMocked = true;
+  globalThis.Date = new Proxy(ORIGINAL_TIMERS.Date, {
+    apply: (Date) => new Date(fakeNow).toString(),
+    construct: (Date, args, newTarget) => Reflect.construct(Date, args.length ? args : [fakeNow], newTarget),
+    get: (Date, key, receiver) => key === "now" ? () => fakeNow : Reflect.get(Date, key, receiver),
+  });
 }
 
 function useRealTimers(): typeof vi {
-  if (!fakeTimersInstalled) return vi;
-  fakeTimersInstalled = false;
-  timers.clear();
-  globalThis.setTimeout = ORIGINAL_TIMERS.setTimeout;
-  globalThis.clearTimeout = ORIGINAL_TIMERS.clearTimeout;
-  globalThis.setInterval = ORIGINAL_TIMERS.setInterval;
-  globalThis.clearInterval = ORIGINAL_TIMERS.clearInterval;
-  globalThis.Date = ORIGINAL_TIMERS.Date;
+  if (fakeTimersInstalled) {
+    fakeTimersInstalled = false;
+    timers.clear();
+    globalThis.setTimeout = ORIGINAL_TIMERS.setTimeout;
+    globalThis.clearTimeout = ORIGINAL_TIMERS.clearTimeout;
+    globalThis.setInterval = ORIGINAL_TIMERS.setInterval;
+    globalThis.clearInterval = ORIGINAL_TIMERS.clearInterval;
+  }
+  if (dateMocked) {
+    dateMocked = false;
+    globalThis.Date = ORIGINAL_TIMERS.Date;
+  }
   return vi;
 }
 
-function runDueTimers(target: number, onlyPending: boolean): void {
-  const pending = onlyPending ? new Set(timers.keys()) : undefined;
+function runDueTimers(target: number, pending?: Set<number>): void {
+  let callbacks = 0;
+  const initialShift = clockShift;
+  const deadline = () => target + (clockShift - initialShift);
   while (true) {
     let next: TimerEntry | undefined;
     for (const timer of timers.values()) {
       if (
-        timer.time <= target &&
+        timer.time <= deadline() &&
         (!pending || pending.has(timer.id)) &&
         (!next || timer.time < next.time)
       ) {
@@ -432,43 +431,29 @@ function runDueTimers(target: number, onlyPending: boolean): void {
       }
     }
     if (!next) break;
+    if (callbacks++ >= 10_000) throw new Error("Aborted after running 10000 timers.");
     fakeNow = next.time;
-    timers.delete(next.id);
+    pending?.delete(next.id);
+    if (next.interval !== undefined) next.time += next.interval;
+    else timers.delete(next.id);
     next.callback(...next.args);
-    if (next.interval !== undefined && (!pending || pending.has(next.id))) {
-      next.time = fakeNow + next.interval;
-      timers.set(next.id, next);
-      if (onlyPending) pending?.delete(next.id);
-    }
   }
-  fakeNow = target;
+  if (Number.isFinite(target)) fakeNow = deadline();
 }
 
 function advanceTimersByTime(ms: number): typeof vi {
-  runDueTimers(fakeNow + Math.max(0, ms), false);
+  if (!Number.isFinite(ms)) throw new RangeError("Invalid timer advance");
+  runDueTimers(fakeNow + Math.max(0, ms));
   return vi;
 }
 
 function runAllTimers(): typeof vi {
-  // setInterval reschedules itself, so the queue may never drain. Bound the run
-  // (mirroring Vitest) instead of looping forever.
-  let iterations = 0;
-  while (timers.size > 0) {
-    if (iterations++ >= 10_000) {
-      throw new Error(
-        "vi.runAllTimers() aborted after running 10000 timers; a setInterval likely never stops rescheduling",
-      );
-    }
-    const nextTime = Math.min(
-      ...[...timers.values()].map((timer) => timer.time),
-    );
-    runDueTimers(nextTime, false);
-  }
+  runDueTimers(Number.POSITIVE_INFINITY);
   return vi;
 }
 
 function runOnlyPendingTimers(): typeof vi {
-  runDueTimers(Number.POSITIVE_INFINITY, true);
+  runDueTimers(Number.POSITIVE_INFINITY, new Set(timers.keys()));
   return vi;
 }
 
@@ -477,14 +462,82 @@ function clearAllTimers(): typeof vi {
   return vi;
 }
 
-function setSystemTime(time: number | string | Date): typeof vi {
-  fakeNow =
-    time instanceof Date
-      ? time.getTime()
-      : typeof time === "string"
-        ? new Date(time).getTime()
-        : time;
+/** Structural subset shared by Temporal.Instant and Temporal.ZonedDateTime. */
+export type SystemTime = number | string | Date | { readonly epochMilliseconds: number };
+
+function setSystemTime(time: SystemTime): typeof vi {
+  const next = typeof time === "number" ? time
+    : typeof time === "string" ? ORIGINAL_TIMERS.Date.parse(time)
+      : "epochMilliseconds" in time ? time.epochMilliseconds : time.getTime();
+  if (!Number.isFinite(next)) throw new RangeError("Invalid system time");
+  if (fakeTimersInstalled) {
+    const delta = next - fakeNow;
+    clockShift += delta;
+    for (const timer of timers.values()) timer.time += delta;
+  }
+  fakeNow = next;
+  mockDate();
   return vi;
+}
+
+export interface WaitOptions {
+  interval?: number;
+  timeout?: number;
+  message?: string;
+}
+
+type Truthy<T> = T extends false | "" | 0 | 0n | null | undefined ? never : T;
+
+function wait<T>(callback: () => T | Promise<T>, options: number | WaitOptions, until: boolean): Promise<T> {
+  const { timeout = 1000, interval = 50, message } = typeof options === "number" ? { timeout: options } : options;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let checking = false;
+    let lastError: { value: unknown } | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      settled = true;
+      realClearTimeout(deadline);
+      if (timer !== undefined) realClearTimeout(timer);
+    };
+    const fail = (error: unknown) => {
+      stop();
+      reject(message ? new Error(`${message}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }) : error);
+    };
+    const deadline = realSetTimeout(() => {
+      fail(lastError ? lastError.value : new Error(`Timed out in vi.${until ? "waitUntil" : "waitFor"} after ${timeout}ms`));
+    }, timeout);
+    async function check() {
+      checking = true;
+      try {
+        const value = await callback();
+        if (settled) return;
+        if (!until || value) {
+          stop();
+          resolve(value);
+        }
+      } catch (error) {
+        if (settled) return;
+        if (until) { fail(error); return; }
+        lastError = { value: error };
+      } finally {
+        checking = false;
+      }
+    }
+    function tick() {
+      if (settled) return;
+      try {
+        if (fakeTimersInstalled) advanceTimersByTime(interval);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      // The pending callback may itself be waiting on the fake clock.
+      timer = realSetTimeout(tick, interval);
+      if (!checking) void check();
+    }
+    tick();
+  });
 }
 
 // ---- module mocks -----------------------------------------------------------
@@ -569,8 +622,11 @@ export const vi = {
   runOnlyPendingTimers,
   clearAllTimers,
   setSystemTime,
-  getMockedSystemTime: () => (fakeTimersInstalled ? new Date(fakeNow) : null),
+  isFakeTimers: () => fakeTimersInstalled,
+  getMockedSystemTime: () => (dateMocked ? new ORIGINAL_TIMERS.Date(fakeNow) : null),
   getRealSystemTime: () => ORIGINAL_TIMERS.Date.now(),
+  waitFor: <T>(callback: () => T | Promise<T>, options: number | WaitOptions = {}) => wait(callback, options, false),
+  waitUntil: <T>(callback: () => T | Promise<T>, options: number | WaitOptions = {}) => wait(callback, options, true) as Promise<Truthy<T>>,
   mock: mockModule,
   doMock: mockModule,
   unmock,

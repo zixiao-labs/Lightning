@@ -75,8 +75,8 @@ jobs:
           node bin/lightning.mjs bench --root playground/bench
 
   browser:
-    name: Chromium browser workflows
-    # Playwright 1.60.0 supports Ubuntu 24.04, not 26.04; avoid ubuntu-latest drift.
+    name: Chromium Browser Mode and Test UI
+    # Use the same Playwright-supported OS for browser binaries and system deps.
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

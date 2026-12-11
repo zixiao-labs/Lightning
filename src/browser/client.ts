@@ -13,6 +13,7 @@ import { LIGHTNING_API_URL } from "./plugin.ts";
 
 const ENTRY_JS = `
 const token = new URLSearchParams(location.search).get("token");
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 
 function post(path, body) {
   return fetch("/__lightning__/" + path, {
@@ -66,7 +67,13 @@ function safeError(error) {
 }
 
 function safeResults(results) {
-  return results.map((r) => ({ ...r, ...(r.error ? { error: safeError(r.error) } : {}) }));
+  return results.map((r) => ({
+    ...r,
+    ...(r.error ? { error: safeError(r.error) } : {}),
+    ...(r.attempts ? { attempts: r.attempts.map((attempt) => ({
+      ...attempt, ...(attempt.error ? { error: safeError(attempt.error) } : {}),
+    })) } : {}),
+  }));
 }
 
 async function importErrorDetail(testUrl, error) {
@@ -143,7 +150,7 @@ async function main() {
       durationBreakdown.testsMs += performance.now() - testsStart;
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
     for (const [index, error] of unhandled.errors.entries()) {
       results.push({ fullName: "Unhandled error " + (index + 1), state: "fail", durationMs: 0, error });
     }
@@ -155,6 +162,7 @@ async function main() {
       durationMs: performance.now() - start,
       durationBreakdown,
       results: safeResults(results),
+      partial: collected.hasOnly || cfg.hasGlobalOnly || Boolean(cfg.namePattern),
       ...(cfg.coverageProvider === "istanbul" ? { istanbulCoverage: runner.finishIstanbulCoverage() } : {}),
       ...(snapshot ? { snapshot } : {}),
     });

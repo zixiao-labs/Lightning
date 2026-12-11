@@ -41,7 +41,7 @@ function fileLabel(opts: ReporterOptions, file: FileResult): string {
 }
 
 export function createDefaultReporter(opts: ReporterOptions): Reporter {
-  const failures: Array<{ file: string; result?: TestResult; fileError?: FileResult["error"] }> = [];
+  const failures: Array<{ file: string; browser?: string; result?: TestResult; fileError?: FileResult["error"] }> = [];
 
   return {
     onStart(fileCount) {
@@ -51,12 +51,14 @@ export function createDefaultReporter(opts: ReporterOptions): Reporter {
 
     onFileDone(file) {
       const name = fileLabel(opts, file);
+      const browser = file.browserInstance ?? file.browser;
+      const failureLabel = { file: name, ...(browser ? { browser } : {}) };
       const envLabel =
-        file.browser ?? (file.environment && file.environment !== "node" ? file.environment : undefined);
+        file.browserInstance ?? file.browser ?? (file.environment && file.environment !== "node" ? file.environment : undefined);
       const env = envLabel ? c.dim(` (${envLabel})`) : "";
       if (file.error) {
         console.log(`${c.red("✗")} ${c.red(name)} ${c.dim("(failed to load)")}${env}`);
-        failures.push({ file: name, fileError: file.error });
+        failures.push({ ...failureLabel, fileError: file.error });
         return;
       }
 
@@ -69,7 +71,7 @@ export function createDefaultReporter(opts: ReporterOptions): Reporter {
         const suffix = r.state === "todo" ? c.dim(" [todo]") : r.state === "skip" ? c.dim(" [skipped]") : "";
         const dur = r.state === "pass" && r.durationMs >= 1 ? c.dim(` ${Math.round(r.durationMs)}ms`) : "";
         console.log(`  ${STATE_GLYPH[r.state]} ${leaf}${suffix}${dur}`);
-        if (r.state === "fail") failures.push({ file: name, result: r });
+        if (r.state === "fail") failures.push({ ...failureLabel, result: r });
       }
     },
 
@@ -78,7 +80,8 @@ export function createDefaultReporter(opts: ReporterOptions): Reporter {
         console.log(`\n${c.bold(c.red("Failures:"))}\n`);
         failures.forEach((f, i) => {
           const title = f.result ? f.result.fullName : `${f.file} (load error)`;
-          console.log(`${c.red(`${i + 1})`)} ${c.bold(title)}  ${c.dim(c.gray(f.file))}`);
+          const label = f.browser ? `${f.file} (${f.browser})` : f.file;
+          console.log(`${c.red(`${i + 1})`)} ${c.bold(title)}  ${c.dim(c.gray(label))}`);
           const err = f.result?.error ?? f.fileError;
           if (err) {
             console.log(indentLines(c.red(err.message), "   "));

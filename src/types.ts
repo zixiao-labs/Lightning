@@ -24,16 +24,28 @@ export type BrowserProviderName = "playwright" | "webdriverio";
 /** Real browsers a browser-mode run can target. */
 export type BrowserName = "chromium" | "firefox" | "webkit";
 
+export interface BrowserInstanceOptions {
+  browser: BrowserName;
+  name?: string;
+  viewport?: { width: number; height: number };
+  headless?: boolean;
+}
+
 /** Browser-mode options (ROADMAP Phase 5): run spec files in real browsers. */
 export interface BrowserOptions {
   /** Run tests in a real browser instead of a Node pool. Also `--browser`. */
   enabled?: boolean;
   /** Browser driver. Only `playwright` is implemented today. */
   provider?: BrowserProviderName;
-  /** Browser matrix; every test file runs once per entry. Default `["chromium"]`. */
+  /** Legacy shorthand for instances. Default `["chromium"]`. */
   browsers?: BrowserName[];
+  /** Run every file in each named browser setup. */
+  instances?: BrowserInstanceOptions[];
+  viewport?: BrowserInstanceOptions["viewport"];
   /** Launch without a visible window. Default true; `--headed` flips it. */
   headless?: boolean;
+  /** Capture native Playwright traces (opt-in). */
+  traceView?: boolean | "off" | "on" | "failure-only";
 }
 
 /** Built-in reporter names. Custom strings are resolved as reporter module ids. */
@@ -173,6 +185,17 @@ export interface TestResult {
   retryCount?: number;
   /** 1-based repeat index when a repeated test emits multiple results. */
   repeatIndex?: number;
+  /** All executed attempts for this result, including failures before a retry passed. */
+  attempts?: TestAttempt[];
+}
+
+export interface TestAttempt {
+  state: "pass" | "fail";
+  error?: Pick<TestError, "message" | "stack">;
+  durationMs: number;
+  startTime: number;
+  retryIndex: number;
+  repeatIndex: number;
 }
 
 export interface TestError {
@@ -187,6 +210,8 @@ export interface FileResult {
   /** Absolute path to the spec file. */
   filepath: string;
   results: TestResult[];
+  /** Only a focused or name-filtered subset of this file's tests could run. */
+  partial?: boolean;
   /** Errors that escaped test/hook promises; these always fail the file. */
   unhandledErrors?: TestError[];
   /** A collection/import-time error (file failed before any test ran). */
@@ -196,6 +221,9 @@ export interface FileResult {
   environment?: TestEnvironment;
   /** Browser this file ran in (browser mode only). */
   browser?: BrowserName;
+  browserInstance?: string;
+  /** Path to a native Playwright trace, when captured. */
+  browserTrace?: string;
   /** Project display name when running a multi-project config. */
   projectName?: string;
   /** Per-file phase timings used by the default duration summary. */
@@ -252,6 +280,10 @@ export interface TestOptions {
   outputFile?: string | Partial<Record<BuiltinReporter, string>>;
   /** Inject `test`/`expect`/... onto `globalThis` (Vitest `globals`). Default false. */
   globals?: boolean;
+  /** Enable the live Test UI in watch mode. */
+  ui?: boolean;
+  /** Open the Test UI in the default browser. Defaults to true in an interactive terminal. */
+  open?: boolean;
   /** Default per-test timeout in ms. Default 5000. */
   testTimeout?: number;
   /** Only run tests whose full name matches this substring/pattern. */
@@ -298,6 +330,8 @@ export interface ResolvedLightningConfig {
   benchmark: { baseline?: string; compare?: string; threshold?: number };
   outputFile?: string | Partial<Record<BuiltinReporter, string>>;
   globals: boolean;
+  ui: boolean;
+  open: boolean;
   testTimeout: number;
   testNamePattern?: RegExp;
   reporters: ReporterConfig[];
@@ -312,8 +346,8 @@ export interface ResolvedLightningConfig {
   browser: {
     enabled: boolean;
     provider: BrowserProviderName;
-    browsers: BrowserName[];
-    headless: boolean;
+    instances: Array<BrowserInstanceOptions & { name: string; headless: boolean }>;
+    trace: "off" | "on" | "failure-only";
   };
   coverage: Required<Omit<CoverageOptions, "thresholds">> & {
     thresholds?: CoverageThresholds;

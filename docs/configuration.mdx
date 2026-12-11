@@ -69,8 +69,8 @@ Projects may be inline config objects, config-file paths, directories, or
 positive glob patterns. Inline project defaults inherit from the root; set
 `extends: false` to opt out. Referenced configs may contain nested projects.
 Select a project with `lightning run --project unit` (or `-p unit`); parent
-names select nested children. Watch one project at a time. Root reporters run
-once for the full invocation and aggregate project results.
+names select nested children. Watch and Test UI can follow multiple projects
+at once. Root reporters run once per run and aggregate project results.
 
 ## Browser mode
 
@@ -90,18 +90,51 @@ export default defineConfig({
     browser: {
       enabled: true,
       provider: "playwright",
-      browsers: ["chromium"],
       headless: true,
+      instances: [
+        { browser: "chromium", name: "desktop", viewport: { width: 1280, height: 800 } },
+        { browser: "chromium", name: "phone", viewport: { width: 390, height: 844 } },
+      ],
+      traceView: "failure-only",
     },
   },
 });
 ```
 
-`browser.browsers` accepts `chromium`, `firefox`, and `webkit`; browser binaries
-must be installed. `--browser` enables browser mode for a run, and
-`--browser-name` selects a browser. Browser test attempts run serially. Import
-DOM helpers from `@lightning-js/lightning/browser` and await each `userEvent`
-interaction.
+`browser.instances` accepts `chromium`, `firefox`, and `webkit`. Give instances
+of the same browser distinct names. Viewport and headless settings can be
+changed per instance; a phone-sized viewport does not emulate a mobile device.
+The `browsers` shorthand remains supported when `instances` is not set.
+`--browser` enables browser mode, `--browser-name` selects engines, and `--headed`
+overrides all instances' headless settings. Browser binaries must be installed.
+Browser test attempts run serially. Import DOM helpers from
+`@lightning-js/lightning/browser` and await each `userEvent` interaction.
+
+`traceView` defaults to `"off"`. Use `"on"` to keep all traces or
+`"failure-only"` to keep failed files' traces. The `true` and `false` shorthands
+mean `"on"` and `"off"` respectively. Lightning stores native Playwright ZIP
+archives under `test-results/browser-traces` and shows their paths in Test UI
+or JSON results. Traces can include DOM snapshots and screenshots; treat them
+as test artifacts, not public logs. This is not Vitest's integrated trace viewer.
+
+## Live Test UI
+
+Use `lightning --ui`, `lightning watch --ui`, or set `test.ui: true`.
+The UI requires watch mode and works with Node and Browser Mode projects.
+It starts on a random loopback port. Use the full URL printed in the terminal,
+including its session token. It opens the browser by default in interactive
+non-CI terminals; set `test.open: false` or pass `--no-open` to opt out.
+
+The UI supports all built-in styles and palette presets of Zixiao UI Kits,
+with light, dark, or system appearance. Selections persist on reload within
+the same watch session. The bundled UI Kit and other third-party notices are
+included in `dist/test-ui/NOTICE.md`. No Vitest UI code is vendored.
+
+`lightning run --last-failed` uses file-level history stored in
+`test-results/.last-failed-v1.json`. It respects normal file/project filters
+and does not select previously unseen files. `.only` in a file outside the
+selected rerun does not affect it. The UI's **Rerun failed** action uses current
+watch-session results, not that on-disk history.
 
 ## Coverage
 
@@ -129,7 +162,10 @@ Providers are `v8` and `istanbul`. V8 maps evaluated JavaScript ranges and its
 metrics are not identical to AST instrumentation. Istanbul instruments original
 JS/TS/JSX source. Browser V8 coverage requires Chromium; use Istanbul for
 Firefox/WebKit or when instrumentation-level metrics are required. Threshold
-failures return a non-zero exit status.
+failures return a non-zero exit status. A partial rerun can still emit coverage,
+but it does not replace the project's last full threshold verdict in watch mode.
+Set distinct `coverage.reportsDirectory` paths for watch projects that would
+otherwise write the same coverage report.
 
 ## Type tests and reports
 

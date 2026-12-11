@@ -25,7 +25,7 @@ function toError(value: unknown): TestError {
   return { message: String(value) };
 }
 
-function errorFileResult(file: string, error: unknown): FileResult {
+export function errorFileResult(file: string, error: unknown): FileResult {
   return { filepath: file, results: [], error: toError(error), durationMs: 0 };
 }
 

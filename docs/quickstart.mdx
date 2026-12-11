@@ -2,7 +2,7 @@
 
 Lightning is a Nasti-native test runner for Node.js, DOM emulators, and real
 browsers. It runs TypeScript, JSX, and ESM through Nasti's module pipeline.
-Its Vitest 5.0.3 compatibility covers a supported API subset, not every
+Its Vitest 5.1.2 compatibility covers a supported API subset, not every
 Vitest or Jest feature.
 
 ## Install and run your first test
@@ -32,9 +32,11 @@ pnpm exec lightning run sum.test.ts
 pnpm exec lightning watch
 ```
 
-Use `run` in CI. Without a subcommand or an explicit `--watch` or `--no-watch`
-flag, Lightning watches when standard input is a terminal (TTY) and runs once
-otherwise.
+Use `run --no-ui` in CI if your config enables `test.ui`, or set `test.ui: false`
+in your CI config. Without a subcommand or an explicit `--watch` or `--no-watch`
+flag, Lightning watches when standard input is a terminal (TTY) outside CI or
+when `test.ui: true`, even without a TTY. The explicit `run` subcommand always
+runs once and rejects an enabled UI. `--last-failed` also runs once by default.
 
 ## Choose where tests run
 

@@ -1,11 +1,14 @@
 /** Built-package/CLI contract tests: pnpm build && node --test test/cli.integration.mjs */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const exec = promisify(execFile);
@@ -24,7 +27,7 @@ async function fixture(t, files) {
 }
 async function cli(dir, flags = [], command = "run") {
   try {
-    const result = await exec(process.execPath, [path.join(root, "bin/lightning.mjs"), command, "--root", dir, ...flags], {
+    const result = await exec(process.execPath, [path.join(root, "bin/lightning.mjs"), ...(command ? [command] : []), "--root", dir, ...flags], {
       timeout: 25000, maxBuffer: 4 * 1024 * 1024,
     });
     return { code: 0, ...result };
@@ -35,6 +38,544 @@ async function cli(dir, flags = [], command = "run") {
 }
 const config = (options) => `export default ${JSON.stringify(options)};`;
 const simple = 'import {test,expect} from "vitest"; test("works",()=>expect(2).toBe(2));';
+const broken = 'import {test} from "vitest"; test("broken",()=>{throw new Error("broken")});';
+
+// Test the real Nasti HTTP contract without requiring browser binaries:
+// fetch the requested spec and report its load status using the page protocol.
+const playwrightFixture = {
+  "node_modules/playwright/package.json": '{"type":"module","exports":"./index.mjs"}',
+  "node_modules/playwright/index.mjs": `
+    const close = async () => {};
+    export const chromium = { async launch() { return {
+      close,
+      async newContext() { return {
+        close,
+        async newPage() { return {
+          close, on() {}, async exposeBinding() {},
+          async goto(address) {
+            const tester = new URL(address);
+            const page = await fetch(tester);
+            if (!page.ok) throw new Error("Tester HTTP " + page.status);
+            await page.text();
+            const run = await fetch(new URL("config" + tester.search, tester)).then(response => response.json());
+            const spec = await fetch(new URL(run.testUrl, tester));
+            await spec.text();
+            const result = await fetch(new URL("result", tester), {
+              method: "POST",
+              body: JSON.stringify({ token: tester.searchParams.get("token"), durationMs: 0,
+                ...(spec.ok ? { results: [{ fullName: "fixture loaded", state: "pass", durationMs: 0 }] }
+                  : { error: { message: "Spec HTTP " + spec.status } }) }),
+            });
+            if (!result.ok) throw new Error("Result HTTP " + result.status);
+          },
+        }; },
+      }; },
+    }; } };
+    export const firefox = { async launch() { throw new Error("fixture Firefox binary missing"); } };
+  `,
+};
+
+test("last-failed is scoped to known failures, preserves another file's history, and clears a fixed spec", { timeout: 60000 }, async (t) => {
+  const dir = await fixture(t, { "a.test.ts": broken, "b.test.ts": broken, "unrelated.test.ts": simple });
+  const report = async (...flags) => {
+    const result = await cli(dir, ["--reporter", "json", ...flags]);
+    assert.equal(result.stderr, "");
+    return JSON.parse(result.stdout).files.map(({ filepath }) => path.basename(filepath));
+  };
+  assert.deepEqual(await report("--last-failed"), []);
+  assert.deepEqual(await report(), ["a.test.ts", "b.test.ts", "unrelated.test.ts"]);
+  assert.deepEqual(await report("--last-failed"), ["a.test.ts", "b.test.ts"]);
+  await writeFile(path.join(dir, "a.test.ts"), simple);
+  assert.deepEqual(await report("--last-failed", "a.test.ts"), ["a.test.ts"]);
+  assert.deepEqual(await report("--last-failed"), ["b.test.ts"]);
+});
+
+test("last-failed keeps shard membership, ignores focus on another shard, and overrides inherited UI", async (t) => {
+  const dir = await fixture(t, { "a.test.ts": simple, "b.test.ts": simple, "c.test.ts": broken });
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  assert.equal((await cli(dir, flags)).code, 1);
+  await writeFile(path.join(dir, "b.test.ts"), 'import {test} from "vitest"; test.only("focus",()=>{});');
+  await writeFile(path.join(dir, "lightning.config.mjs"), config({ test: { ui: true } }));
+  const first = await cli(dir, [...flags, "--last-failed", "--shard", "2/2"], "");
+  assert.deepEqual(JSON.parse(first.stdout).files, []);
+  const second = await cli(dir, [...flags, "--last-failed", "--shard", "1/2"]);
+  assert.equal(second.code, 1);
+  assert.equal(JSON.parse(second.stdout).files[0].results[0].state, "fail");
+  assert.match((await cli(dir, ["--last-failed"], "watch")).stderr, /run-only/);
+  assert.match((await cli(dir, ["--last-failed", "--ui"])).stderr, /run-only/);
+});
+
+test("--last-failed ignores focus in a passing file excluded from the rerun", async (t) => {
+  const dir = await fixture(t, { "a.test.ts": simple, "b.test.ts": broken });
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  assert.equal((await cli(dir, flags)).code, 1);
+  await writeFile(path.join(dir, "a.test.ts"), simple.replace("test(", "test.only("));
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 1, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath, results }) => [
+    path.basename(filepath), results[0].state,
+  ]), [["b.test.ts", "fail"]]);
+});
+
+test("runtime-only focus does not clear a previous failure", async (t) => {
+  const dir = await fixture(t, { "a.test.ts": broken });
+  const flags = ["--reporter", "json"];
+  assert.equal((await cli(dir, flags)).code, 1);
+  await writeFile(path.join(dir, "a.test.ts"), `
+    import {test} from "vitest";
+    const focus = test["on" + "ly"];
+    focus("focus",()=>{});
+    test("broken",()=>{throw new Error("still broken")});
+  `);
+  const focused = await cli(dir, flags);
+  assert.equal(focused.code, 0, focused.stdout + focused.stderr);
+  assert.equal(JSON.parse(focused.stdout).files[0].partial, true);
+  await writeFile(path.join(dir, "a.test.ts"), broken);
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 1);
+  assert.equal(JSON.parse(rerun.stdout).files.length, 1);
+});
+
+test("ordinary runs report results despite failure history read or write errors", async (t) => {
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  const dir = await fixture(t, { "a.test.ts": broken, "test-results/.last-failed-v1.json": "invalid" });
+  const ordinary = await cli(dir, flags);
+  assert.match(ordinary.stderr, /Could not read failure history/);
+  assert.equal(JSON.parse(ordinary.stdout).summary.failedTests, 1);
+  const requested = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(requested.code, 1);
+  assert.match(requested.stderr, /Could not read failure history/);
+  assert.equal(requested.stdout, "");
+
+  await rm(path.join(dir, "test-results"), { recursive: true });
+  await writeFile(path.join(dir, "a.test.ts"), `
+    import {writeFileSync} from "node:fs";
+    import {test} from "vitest";
+    test("block the history directory after loading",()=> {
+      writeFileSync(${JSON.stringify(path.join(dir, "test-results"))}, "not a directory");
+      throw new Error("still report the failure");
+    });
+  `);
+  const blocked = await cli(dir, flags);
+  assert.match(blocked.stderr, /Could not save failure history/);
+  assert.equal(JSON.parse(blocked.stdout).summary.failedTests, 1);
+});
+
+test("concurrent runs preserve failure history outside their own file filters", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `import { existsSync, writeFileSync } from "node:fs";
+      import { setTimeout } from "node:timers/promises";
+      export default { test: { pool: "inline", reporters: [{ async onStart() {
+        const marker = process.argv.at(-1);
+        writeFileSync(new URL(marker + ".ready", import.meta.url), "");
+        for (let i = 0; i < 200; i++) {
+          if (["a", "b"].every(id => existsSync(new URL(id + ".test.ts.ready", import.meta.url)))) return;
+          await setTimeout(20);
+        }
+        throw new Error("second run did not start");
+      } }] } };`,
+    "a.test.ts": broken, "b.test.ts": broken,
+  });
+  const results = await Promise.all(["a", "b"].map((id) => cli(dir, [`${id}.test.ts`])));
+  assert.ok(results.every(({ code, stderr }) => code === 1 && !stderr), JSON.stringify(results));
+  const rerun = await cli(dir, ["--last-failed", "--reporter", "json"]);
+  assert.equal(JSON.parse(rerun.stdout).summary.failedTests, 2);
+});
+
+test("failure history leaves a live lock alone and recovers it after the owner exits", { timeout: 15000 }, async (t) => {
+  const dir = await fixture(t, { "a.test.ts": broken, "b.test.ts": broken });
+  const lock = path.join(dir, "test-results/.last-failed-v1.json.lock");
+  const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = once(holder, "exit");
+  t.after(async () => { holder.kill(); await exited; });
+  await mkdir(lock, { recursive: true });
+  const owner = `${holder.pid}-${randomUUID()}`;
+  await writeFile(path.join(lock, owner), "");
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  const blocked = await cli(dir, flags);
+  assert.match(blocked.stderr, /Timed out waiting for .*\.lock/);
+  assert.equal(JSON.parse(blocked.stdout).summary.failedTests, 2);
+  assert.deepEqual(await readdir(lock), [owner]);
+
+  holder.kill("SIGKILL");
+  await exited;
+  const recovered = await Promise.all(["a", "b"].map((id) => cli(dir, [...flags, `${id}.test.ts`])));
+  assert.ok(recovered.every(({ code, stderr }) => code === 1 && !stderr), JSON.stringify(recovered));
+  await assert.rejects(readdir(lock), { code: "ENOENT" });
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.stderr, "");
+  assert.equal(JSON.parse(rerun.stdout).summary.failedTests, 2);
+});
+
+test("browser selection validates only the selected project (without launching a browser)", async (t) => {
+  const browser = (engine) => ({ enabled: true, instances: [{ browser: engine }] });
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { browser: browser("webkit"), projects: [
+      { test: { name: "firefox", browser: browser("firefox") } },
+      { test: { name: "chromium", browser: browser("chromium") } },
+    ] } }),
+  });
+  const result = await cli(dir, ["--browser-name", "chromium", "--project", "chromium", "--reporter", "json"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).files, []);
+  const mismatch = await cli(dir, ["--browser-name", "chromium", "--project", "firefox"]);
+  assert.equal(mismatch.code, 1);
+  assert.match(mismatch.stderr, /No configured browser instances match/);
+});
+
+test("--browser-name does not require a matching instance in a selected Node project", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { projects: [
+      { test: { name: "node", browser: { enabled: false, instances: [{ browser: "chromium" }] } } },
+      { test: { name: "firefox", include: ["browser.spec.ts"],
+        browser: { enabled: true, instances: [{ browser: "firefox" }] } } },
+    ] } }),
+    "runtime.test.ts": simple,
+  });
+  const result = await cli(dir, ["--browser-name", "firefox", "--reporter", "json"]);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).files.map(({ projectName }) => projectName), ["node"]);
+});
+
+test("empty project names fall back to distinct names in failure history", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { projects: [
+      { name: "", test: { name: "" }, plugins: [{ name: "fail", transform(code, id) {
+        if (id.endsWith("/same.test.ts")) return code.replace('"pass"', '"fail"');
+      } }] },
+      { test: { name: { label: "" } } },
+    ] } };`,
+    "same.test.ts": 'import {test,expect} from "vitest"; test("shared",()=>expect("pass").toBe(`pass`));',
+  });
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  const results = async (...extra) => {
+    const result = await cli(dir, [...flags, ...extra]);
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    return JSON.parse(result.stdout).files.map(({ projectName, results }) => [projectName, results[0].state]);
+  };
+  assert.deepEqual(await results(), [["project-1", "fail"], ["project-2", "pass"]]);
+  assert.deepEqual(await results("--last-failed"), [["project-1", "fail"]]);
+});
+
+test("browser history does not reuse Node runtime failures but still selects type failures", async (t) => {
+  const dir = await fixture(t, {
+    "runtime.test.ts": broken,
+    "types.test-d.ts": "const wrong: number = 'not a number';",
+  });
+  const flags = ["--typecheck", "--reporter", "json"];
+  const first = await cli(dir, flags);
+  assert.equal(JSON.parse(first.stdout).summary.failedFiles, 2);
+  const second = await cli(dir, [...flags, "--browser", "--last-failed"]);
+  assert.equal(second.code, 1);
+  assert.deepEqual(JSON.parse(second.stdout).files.map((file) => path.basename(file.filepath)), ["types.test-d.ts"]);
+});
+
+test("--last-failed remembers a Browser Mode load error under the discovered path and instance", async (t) => {
+  const dir = await fixture(t, {
+    ...playwrightFixture,
+    "lightning.config.mjs": config({ test: {
+      browser: { enabled: true, instances: [{ browser: "chromium", name: "desk" }] },
+    } }),
+    "bad.test.ts": "export const = ;",
+    "good.test.ts": simple,
+  });
+  const flags = ["--reporter", "json"];
+  const first = await cli(dir, flags);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(JSON.parse(first.stdout).files.length, 2);
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 1, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath, browserInstance, error }) =>
+    [path.normalize(filepath), browserInstance, error?.message]), [[path.join(dir, "bad.test.ts"), "desk", "Spec HTTP 500"]]);
+});
+
+test("POSIX filename filters preserve literal backslashes in a spec path", { skip: process.platform === "win32" }, async (t) => {
+  const file = "odd\\name.test.ts";
+  const dir = await fixture(t, { [file]: simple, "odd/name.test.ts": broken });
+  const result = await cli(dir, ["--pool", "inline", "--reporter", "json", file]);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).files.map((entry) => entry.filepath), [path.join(dir, file)]);
+});
+
+test("filtering a run does not enforce full-project coverage thresholds", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { coverage: { enabled: true, provider: "istanbul",
+      reporter: ["json"], include: ["*.js"], thresholds: { lines: 100 } } } }),
+    "source.js": "export const measured = 1;",
+    "covers.test.ts": 'import {test,expect} from "vitest"; import {measured} from "./source.js"; test("covers",()=>expect(measured).toBe(1));',
+    "other.test.ts": simple,
+  });
+  const result = await cli(dir, ["--reporter", "json", "other.test.ts"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).summary.totalFiles, 1);
+  assert.ok(JSON.parse(await readFile(path.join(dir, "coverage/coverage-final.json"), "utf8")));
+});
+
+test("--last-failed writes a subset coverage report without checking project thresholds", async (t) => {
+  const spec = (name, expected) => `import {test, expect} from "vitest"; import {value} from "./${name}.js";
+    test("covers ${name}", () => expect(value()).toBe(${expected}));`;
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { coverage: {
+      enabled: true, reporter: ["json"], include: ["*.js"], thresholds: { lines: 100 },
+    } } }),
+    "a.js": "export function value() { return 1; }",
+    "b.js": "export function value() { return 1; }",
+    "a.test.ts": spec("a", 2),
+    "b.test.ts": spec("b", 1),
+  });
+  const flags = ["--reporter", "json", "--pool", "threads"];
+  const first = await cli(dir, flags);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(JSON.parse(first.stdout).summary.totalFiles, 2, first.stdout);
+  await writeFile(path.join(dir, "a.test.ts"), spec("a", 1));
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 0, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath }) => path.basename(filepath)), ["a.test.ts"]);
+  const report = JSON.parse(await readFile(path.join(dir, "coverage/coverage-final.json"), "utf8"));
+  assert.ok(Object.values(report[path.join(dir, "b.js")].s).every((hits) => hits === 0));
+});
+
+test("retry and repeat attempts retain their independent errors and indexes", { timeout: 15000 }, async (t) => {
+  const dir = await fixture(t, { "attempts.test.ts": `
+    import {test} from "vitest";
+    let calls = 0;
+    test("flaky in each repeat", { retry: 1, repeats: 2 }, () => {
+      if (calls++ % 2 === 0) throw new Error("transient");
+    });
+  ` });
+  const result = await cli(dir, ["--reporter", "json"]);
+  assert.equal(result.code, 0, result.stderr);
+  const attempts = JSON.parse(result.stdout).files[0].results.flatMap((test) =>
+    test.attempts.map(({ state, retryIndex, repeatIndex, error }) => [state, retryIndex, repeatIndex, error?.message]));
+  assert.deepEqual(attempts, [
+    ["fail", 0, 0, "transient"], ["pass", 1, 0, undefined],
+    ["fail", 0, 1, "transient"], ["pass", 1, 1, undefined],
+  ]);
+});
+
+test("live Test UI requires watch mode", async (t) => {
+  const dir = await fixture(t, { "runtime.test.ts": simple });
+  const result = await cli(dir, ["--ui", "--no-open"]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Test UI requires watch mode/);
+});
+
+function startWatch(t, dir) {
+  const child = spawn(process.execPath, [path.join(root, "bin/lightning.mjs"), "watch", "--root", dir, "--no-open"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  return {
+    child, exited, output: () => output,
+    async waitFor(predicate) {
+      const deadline = Date.now() + 8_000;
+      while (!predicate(output) && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(20);
+      assert.ok(predicate(output), output);
+    },
+  };
+}
+
+test("watch reruns unaffected files when global focus changes", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const focused = simple.replace("test(", "test.only(");
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { reporters: [{ onFinished(files) {
+      console.log("STATES " + files.map(file => file.results[0]?.state).join(","));
+    } }] } };`,
+    "a.test.ts": focused, "b.test.ts": broken,
+  });
+  const run = startWatch(t, dir);
+  const completed = (output) => (output.match(/Watch ready/g) ?? []).length;
+  const states = () => [...run.output().matchAll(/STATES (.+)/g)].map(([, value]) => value);
+  await run.waitFor((output) => completed(output) === 1);
+  assert.deepEqual(states(), ["pass,skip"]);
+  await writeFile(path.join(dir, "a.test.ts"), simple);
+  await run.waitFor((output) => completed(output) === 2);
+  assert.deepEqual(states(), ["pass,skip", "pass,fail"]);
+  await writeFile(path.join(dir, "a.test.ts"), focused);
+  await run.waitFor((output) => completed(output) === 3);
+  assert.deepEqual(states(), ["pass,skip", "pass,fail", "pass,skip"]);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [0, null]);
+});
+
+test("watch reports a failed browser launch without losing earlier instances or later projects", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    ...playwrightFixture,
+    "lightning.config.mjs": config({ test: { ui: true, projects: [
+      { test: { name: "browser", include: ["browser.test.ts"], browser: {
+        enabled: true, instances: [{ browser: "chromium" }, { browser: "firefox" }],
+      } } },
+      { test: { name: "node", include: ["node.test.ts"] } },
+    ] } }),
+    "browser.test.ts": simple, "node.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("Watch ready"));
+  const url = new URL(/Lightning Test UI: (\S+)/.exec(run.output())[1]);
+  const response = await fetch(new URL("/api/state", url), { headers: { Authorization: `Bearer ${url.hash.slice(1)}` } });
+  assert.equal(response.status, 200);
+  const view = await response.json();
+  assert.deepEqual(view.files.map(({ project, instance, state }) => [project, instance, state]), [
+    ["browser", "chromium", "pass"], ["browser", "firefox", "fail"], ["node", undefined, "pass"],
+  ]);
+  assert.match(view.files[1].errors[0].message, /fixture Firefox binary missing/);
+  assert.equal(view.completed, view.scheduled);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [1, null]);
+});
+
+test("watch reloads shared Node imports changed while the previous round is still running", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `import path from "node:path";
+      export default { plugins: [{ name: "observe-change", configureServer(server) {
+        server.watcher.on("change", file => {
+          if (path.basename(file) === "shared.ts") console.log("SHARED_CHANGED");
+        });
+      } }] };`,
+    "shared.ts": "export const value = 1;",
+    "a.test.ts": `import { existsSync } from "node:fs"; import { setTimeout } from "node:timers/promises";
+      import { test } from "vitest"; import { value } from "./shared.ts";
+      const marker = new URL("./node_modules/release-round", import.meta.url);
+      test("pause after importing", async () => {
+        console.log("A_VALUE=" + value);
+        while (!existsSync(marker)) await setTimeout(20);
+      });`,
+    "b.test.ts": `import { test } from "vitest"; import { value } from "./shared.ts";
+      test("import after A", () => console.log("B_VALUE=" + value));`,
+  });
+  // Keep the release marker outside the watched project sources.
+  const marker = path.join(dir, "node_modules", "release-round");
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("A_VALUE=1"));
+  await writeFile(path.join(dir, "shared.ts"), "export const value = 2;");
+  await run.waitFor((output) => output.includes("SHARED_CHANGED"));
+  await writeFile(marker, "");
+  await run.waitFor((output) => (output.match(/Watch ready/g) ?? []).length >= 2);
+  assert.deepEqual(run.output().match(/[AB]_VALUE=\d+/g), ["A_VALUE=1", "B_VALUE=2", "A_VALUE=2", "B_VALUE=2"]);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [0, null]);
+});
+
+test("watch keeps each project's last full coverage verdict across partial reruns", {
+  timeout: 25000, skip: process.platform === "win32",
+}, async (t) => {
+  const base = { enabled: true, provider: "istanbul", reporter: ["json"], thresholds: { lines: 100 } };
+  const projects = [
+    { test: { name: "A", include: ["a*.test.ts"], coverage: { ...base, include: ["a.js"], reportsDirectory: "coverage/a" } } },
+    { test: { name: "B", include: ["b*.test.ts"], coverage: { ...base, include: ["b.js"], reportsDirectory: "coverage/b" } } },
+  ];
+  const covers = (name) => `import { test, expect } from "vitest"; import { value } from "./${name}.js";
+    test("covers ${name}", () => expect(value).toBe(1));`;
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { ui: true, projects } }),
+    "a.js": "export const value = 1;",
+    "a1.test.ts": simple,
+    "a2.test.ts": simple,
+    "b.js": "export const value = 1;",
+    "b1.test.ts": covers("b"),
+    "b2.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  const count = (output) => (output.match(/Watch ready/g) ?? []).length;
+  await run.waitFor((output) => count(output) === 1);
+  const url = new URL(/Lightning Test UI: (\S+)/.exec(run.output())[1]);
+  const headers = { Authorization: `Bearer ${url.hash.slice(1)}` };
+  const view = () => fetch(new URL("/api/state", url), { headers }).then((response) => response.json());
+  const request = async (action) => assert.equal((await fetch(new URL(`/api/run/${action}`, url), {
+    method: "POST", headers: { ...headers, Origin: url.origin },
+  })).status, 202);
+  const thresholdFailures = async () => (await view()).errors.map((error) => error.slice(0, 3));
+  assert.deepEqual(await thresholdFailures(), ["[A]"]);
+  await request(`file/${(await view()).files.find((file) => file.path === "b2.test.ts").target}`);
+  await run.waitFor((output) => count(output) === 2);
+  assert.deepEqual(await thresholdFailures(), ["[A]"]);
+  await writeFile(path.join(dir, "a1.test.ts"), covers("a"));
+  await run.waitFor((output) => count(output) === 3);
+  assert.deepEqual(await thresholdFailures(), ["[A]"]);
+  await request("all");
+  await run.waitFor((output) => count(output) === 4);
+  assert.deepEqual(await thresholdFailures(), []);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [0, null]);
+});
+
+test("watch rejects overlapping coverage report paths before running", async (t) => {
+  const dir = await fixture(t, { "lightning.config.mjs": config({ test: {
+    projects: ["A", "B"].map((name) => ({ test: { name } })),
+    coverage: { enabled: true, reporter: ["json", "lcov"] },
+  } }) });
+  const result = await cli(dir, [], "watch");
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Coverage report path conflict.*'A'.*'B'.*coverage-final\.json/);
+});
+
+test("SIGTERM closes watch even if Node module evaluation never resolves", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, { "hung.test.ts": `
+    console.log("import started");
+    await new Promise(() => {});
+  ` });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("import started"));
+  run.child.kill("SIGTERM");
+  await run.waitFor((output) => output.includes("Watch shutdown timed out"));
+  assert.deepEqual(await run.exited, [1, null]);
+});
+
+test("watch's shutdown deadline still applies when one project rejects and another hangs", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { projects: [
+      { test: { name: "rejects" }, plugins: [{ name: "reject-close", closeServer() {
+        throw new Error("fixture close rejected");
+      } }] },
+      { test: { name: "hangs" }, plugins: [{ name: "hang-close", closeServer() {
+        console.log("HANGING_CLOSE");
+        setInterval(() => {}, 1000);
+        return new Promise(() => {});
+      } }] },
+    ] } };`,
+    "a.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("Watch ready"));
+  run.child.kill("SIGTERM");
+  await run.waitFor((output) => output.includes("Watch shutdown timed out"));
+  assert.match(run.output(), /HANGING_CLOSE/);
+  assert.match(run.output(), /Could not close watch project 'rejects'.*fixture close rejected/);
+  assert.deepEqual(await run.exited, [1, null]);
+});
+
+test("watch reports an invalid environment as a file failure and continues the batch", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "a.test.ts": "// @lightning-environment invalid\n" + simple,
+    "b.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("Watch ready"));
+  const output = run.output().replace(/\u001b\[[0-9;]*m/g, "");
+  assert.match(output, /Invalid @lightning-environment/);
+  assert.match(output, /✓ b\.test\.ts/);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [1, null]);
+});
 
 test("declaration tests never execute even with broad include and no exclusions", { timeout: 60000 }, async (t) => {
   const dir = await fixture(t, {

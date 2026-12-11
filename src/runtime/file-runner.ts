@@ -119,6 +119,7 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
     result = {
       filepath: file,
       results,
+      ...(hasOnly || hasGlobalOnly || config.testNamePattern ? { partial: true } : {}),
       durationMs: 0,
       durationBreakdown,
       environment,

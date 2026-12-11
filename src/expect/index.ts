@@ -4,6 +4,7 @@ export { deepEqual, type AsymmetricMatcherInterface } from "../utils/equality.ts
 import { isMockFunction } from "../mock/index.ts";
 import { isWhenChain } from "../mock/when.ts";
 import { getExecutionScope, withExecutionScope, type ExecutionScope } from "../runtime/context.ts";
+import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
 import {
   addSnapshotSerializer,
   matchSnapshot,
@@ -1038,18 +1039,19 @@ function buildPollMatchers(
     ) => {
       const scope = getExecutionScope();
       return trackAsyncAssertion((async () => {
-        const deadline = Date.now() + timeout;
         const controller = new AbortController();
+        const timeoutError = new LightningAssertionError(`expect.poll timed out in ${timeout}ms`);
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let pause: ReturnType<typeof setTimeout> | undefined;
         const expired = new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
+          timer = realSetTimeout(() => {
             controller.abort();
-            reject(new LightningAssertionError(`expect.poll timed out in ${timeout}ms`));
+            reject(timeoutError);
           }, timeout);
         });
         let lastError: unknown;
         try {
-          while (Date.now() <= deadline) {
+          while (!controller.signal.aborted) {
             try {
               const value = await Promise.race([
                 Promise.resolve().then(() => factory({ signal: controller.signal })),
@@ -1069,11 +1071,11 @@ function buildPollMatchers(
               ]);
               return;
             } catch (error) {
-              lastError = error;
               if (controller.signal.aborted) break;
+              lastError = error;
               await Promise.race([
-                new Promise((resolve) => setTimeout(resolve, interval)),
-                expired,
+                new Promise<void>((resolve) => { pause = realSetTimeout(resolve, interval); }),
+                expired.catch(() => undefined),
               ]);
             }
           }
@@ -1084,9 +1086,10 @@ function buildPollMatchers(
             else record();
             return;
           }
-          throw lastError ?? new LightningAssertionError(`expect.poll timed out in ${timeout}ms`);
+          throw lastError ?? timeoutError;
         } finally {
-          clearTimeout(timer);
+          if (timer !== undefined) realClearTimeout(timer);
+          if (pause !== undefined) realClearTimeout(pause);
           controller.abort();
         }
       })());

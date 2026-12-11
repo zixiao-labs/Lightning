@@ -13,11 +13,11 @@
  * the whole file list repeats for each entry of the browser matrix.
  */
 import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import c from "tinyrainbow";
 import { createServer } from "@nasti-toolchain/nasti";
 import type {
-  BrowserName,
   DurationBreakdown,
   FileResult,
   ResolvedLightningConfig,
@@ -31,6 +31,8 @@ import {
   writeSnapshotData,
 } from "../snapshot/index.ts";
 import { normalizePath } from "../node/path-utils.ts";
+import { createOneShotServer } from "../node/one-shot-server.ts";
+import { fileFailed } from "../reporters/summary.ts";
 import { BrowserTestHub, type BrowserResultMessage } from "./middleware.ts";
 import { createBrowserApiPlugin } from "./plugin.ts";
 import { getTransformDuration, prepareTransformTiming } from "../utils/transform-timing.ts";
@@ -94,7 +96,10 @@ function coverageScripts(entries: Awaited<ReturnType<PlaywrightPage["coverage"][
 }
 
 function specUrl(root: string, file: string): string {
-  return "/" + normalizePath(path.relative(root, file));
+  const pathname = "/" + path.relative(root, file).split(path.sep).join("/");
+  // Nasti resolves the raw request path. Keep path-safe characters such as
+  // '+' and '@' literal, but don't let a filename introduce a query or fragment.
+  return encodeURI(pathname).replace(/[?#]/g, encodeURIComponent);
 }
 
 function toError(value: unknown): TestError {
@@ -126,23 +131,17 @@ function rewriteResultOrigins(
   origin: string,
   root: string,
 ): TestResult[] {
-  return results.map((result) =>
-    result.error
-      ? { ...result, error: rewriteErrorOrigin(result.error, origin, root) }
-      : result,
-  );
+  const rewrite = (error: TestError) => rewriteErrorOrigin(error, origin, root);
+  return results.map((result) => ({
+    ...result,
+    ...(result.error ? { error: rewrite(result.error) } : {}),
+    ...(result.attempts ? { attempts: result.attempts.map((attempt) => attempt.error
+      ? { ...attempt, error: rewrite(attempt.error) }
+      : attempt) } : {}),
+  }));
 }
 
-async function safeOnFileDone(
-  onFileDone: BrowserPoolOptions["onFileDone"],
-  result: FileResult,
-): Promise<void> {
-  try {
-    await onFileDone(result);
-  } catch (error) {
-    console.error(`[lightning] onFileDone failed for ${result.filepath}:`, error);
-  }
-}
+type Instance = ResolvedLightningConfig["browser"]["instances"][number];
 
 interface FileRunContext {
   config: ResolvedLightningConfig;
@@ -151,15 +150,27 @@ interface FileRunContext {
   origin: string;
   browser: PlaywrightBrowser;
   sharedContext: PlaywrightContext | undefined;
-  browserName: BrowserName;
+  instance: Instance;
   hasGlobalOnly: boolean;
+}
+
+async function createContext(browser: PlaywrightBrowser, instance: Instance, trace: boolean) {
+  const context = await browser.newContext(instance.viewport ? { viewport: instance.viewport } : undefined);
+  try {
+    if (trace) await context.tracing.start({ screenshots: true, snapshots: true });
+    return context;
+  } catch (error) {
+    await context.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function runFileInBrowser(
   ctx: FileRunContext,
   file: string,
 ): Promise<FileResult> {
-  const { config, hub, origin, browserName } = ctx;
+  const { config, hub, origin, instance } = ctx;
+  const trace = config.browser.trace;
   const start = performance.now();
   const durationBreakdown: DurationBreakdown = {
     transformMs: 0,
@@ -172,10 +183,17 @@ async function runFileInBrowser(
   let token: string | undefined;
   let context: PlaywrightContext | undefined;
   let page: PlaywrightPage | undefined;
+  let tracing = false;
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
-  let result: FileResult;
+  let result: FileResult | undefined;
 
   try {
+    const relative = path.relative(config.root, file);
+    // Nasti 3.1 can't resolve either delimiter in a filename. Sending %23 or
+    // %3F would look up a different literal filename, not the discovered spec.
+    if (/[?#]/.test(relative)) {
+      throw new Error(`Browser Mode cannot load ${relative}: Nasti 3.1 does not support '?' or '#' in spec paths.`);
+    }
     // May throw on a corrupt .snap — surfaced as this file's load error below.
     const snapshotData = readSnapshotData(snapshotPath);
 
@@ -202,9 +220,13 @@ async function runFileInBrowser(
     const environmentStart = performance.now();
     let runPage: PlaywrightPage;
     try {
-      context = ctx.sharedContext ?? (await ctx.browser.newContext());
+      context = ctx.sharedContext ?? await createContext(ctx.browser, instance, trace !== "off");
       runPage = await context.newPage();
       page = runPage;
+      if (trace !== "off") {
+        await context.tracing.startChunk({ title: `${instance.name}: ${path.relative(config.root, file)}` });
+        tracing = true;
+      }
     } finally {
       durationBreakdown.environmentMs += performance.now() - environmentStart;
     }
@@ -217,7 +239,7 @@ async function runFileInBrowser(
       // dev-pipeline noise, not test output.
       if (text.startsWith("[nasti]")) return;
       const type = message.type();
-      const line = `${c.dim(`[${browserName}]`)} ${text}`;
+      const line = `${c.dim(`[${instance.name}]`)} ${text}`;
       if (type === "error") console.error(line);
       else if (type === "warning") console.warn(line);
       else console.log(line);
@@ -225,7 +247,7 @@ async function runFileInBrowser(
     runPage.on("pageerror", (error) => {
       lastPageError = error;
       console.error(
-        `${c.dim(`[${browserName}]`)} ${c.red(`uncaught error in ${relFile}:`)} ${error.message}`,
+        `${c.dim(`[${instance.name}]`)} ${c.red(`uncaught error in ${relFile}:`)} ${error.message}`,
       );
     });
 
@@ -253,9 +275,9 @@ async function runFileInBrowser(
     await installBrowserInput(runPage);
     if (config.coverage.enabled && config.coverage.provider === "v8") await runPage.coverage.startJSCoverage({ resetOnNavigation: false });
     const transformStart = getTransformDuration(ctx.server, "client");
-    await runPage.goto(`${origin}/__lightning__/?token=${encodeURIComponent(token)}`);
+    const navigation = runPage.goto(`${origin}/__lightning__/?token=${encodeURIComponent(token)}`);
     const message: BrowserResultMessage = await Promise.race([
-      pendingResult,
+      Promise.all([navigation, pendingResult]).then(([, result]) => result),
       watchdog,
       crashed,
     ]);
@@ -285,12 +307,14 @@ async function runFileInBrowser(
     result = {
       filepath: file,
       results: rewriteResultOrigins(message.results ?? [], origin, config.root),
+      ...(message.partial ? { partial: true } : {}),
       ...(message.error
         ? { error: rewriteErrorOrigin(message.error, origin, config.root) }
         : {}),
       durationMs: 0,
       durationBreakdown,
-      browser: browserName,
+      browser: instance.browser,
+      browserInstance: instance.name,
       ...(coverage ? { coverage } : {}),
       ...(message.istanbulCoverage ? { istanbulCoverage: message.istanbulCoverage } : {}),
       ...(config.projectName ? { projectName: config.projectName } : {}),
@@ -302,7 +326,8 @@ async function runFileInBrowser(
       error: toError(error),
       durationMs: 0,
       durationBreakdown,
-      browser: browserName,
+      browser: instance.browser,
+      browserInstance: instance.name,
       ...(config.projectName ? { projectName: config.projectName } : {}),
     };
   } finally {
@@ -310,6 +335,19 @@ async function runFileInBrowser(
     if (token) hub.unregister(token);
     const environmentStart = performance.now();
     try {
+      if (tracing && context && result) {
+        try {
+          if (trace === "on" || (trace === "failure-only" && fileFailed(result))) {
+            const folder = path.join(config.root, "test-results", "browser-traces");
+            await mkdir(folder, { recursive: true });
+            const artifact = path.join(folder, `${randomUUID()}.zip`);
+            await context.tracing.stopChunk({ path: artifact });
+            result.browserTrace = artifact;
+          } else await context.tracing.stopChunk();
+        } catch (error) {
+          result.error ??= toError(error);
+        }
+      }
       if (page) await page.close().catch(() => undefined);
       if (!ctx.sharedContext && context) await context.close().catch(() => undefined);
     } finally {
@@ -321,43 +359,90 @@ async function runFileInBrowser(
   return result;
 }
 
-export async function runFilesInBrowser(
-  options: BrowserPoolOptions,
-): Promise<FileResult[]> {
-  const { config, files, hasGlobalOnly, onFileDone } = options;
-
-  if (config.coverage.enabled && config.coverage.provider === "v8" && config.browser.browsers.some((name) => name !== "chromium")) {
+export function validateBrowserCoverage(config: ResolvedLightningConfig): void {
+  if (config.coverage.enabled && config.coverage.provider === "v8" && config.browser.instances.some(({ browser }) => browser !== "chromium")) {
     throw new Error("Browser JavaScript coverage requires Chromium; Firefox and WebKit coverage are not supported.");
   }
+}
 
+export async function runFilesInBrowser(options: BrowserPoolOptions): Promise<FileResult[]> {
+  const { config, files, hasGlobalOnly, onFileDone } = options;
+  validateBrowserCoverage(config);
+  if (files.length === 0 || options.signal?.aborted) return [];
   const hub = options.hub ?? new BrowserTestHub();
   const results: FileResult[] = [];
-  const server = options.server ?? await createServer({
+  const server = options.server ?? await createOneShotServer({
     ...config.nasti,
+    server: { ...config.nasti.server, host: "127.0.0.1" },
     plugins: [createBrowserApiPlugin(), ...(config.nasti.plugins ?? [])],
   });
+
+  async function record(result: FileResult) {
+    if (options.signal?.aborted) return;
+    results.push(result);
+    await onFileDone(result);
+  }
+
+  // No file ran on this instance, but every scheduled target needs a result.
+  // Preserve the results from other instances and let the workspace continue.
+  async function failInstance(instance: Instance, error: unknown) {
+    for (const file of files) {
+      if (options.signal?.aborted) return;
+      await record({
+        filepath: file,
+        results: [],
+        error: toError(error),
+        durationMs: 0,
+        browser: instance.browser,
+        browserInstance: instance.name,
+        ...(config.projectName ? { projectName: config.projectName } : {}),
+      });
+    }
+  }
 
   try {
     await prepareTransformTiming(server, "client");
     // Port 0 → OS-assigned; Nasti records the actual port on its config.
-    if (!options.server) await server.listen(0);
+    if (!options.server) {
+      server.devtools.mount("/__lightning__", hub.handler);
+      await server.listen(0);
+    }
     const port = server.config.server.port;
-    const origin = `http://localhost:${port}`;
-    if (!options.server) server.middlewares.use("/__lightning__", hub.handler);
+    const origin = `http://127.0.0.1:${port}`;
 
-    const playwright = await loadPlaywrightModule(config.root);
+    let playwright: Awaited<ReturnType<typeof loadPlaywrightModule>>;
+    try {
+      playwright = await loadPlaywrightModule(config.root);
+    } catch (error) {
+      for (const instance of config.browser.instances) await failInstance(instance, error);
+      return results;
+    }
 
-    for (const browserName of config.browser.browsers) {
-      const browserType = playwright[browserName];
-      if (!browserType) {
-        throw new Error(`Playwright does not expose a "${browserName}" browser`);
+    for (const instance of config.browser.instances) {
+      if (options.signal?.aborted) break;
+      let browser: PlaywrightBrowser;
+      try {
+        const browserType = playwright[instance.browser];
+        if (!browserType) throw new Error(`Playwright does not expose a "${instance.browser}" browser`);
+        browser = await browserType.launch({ headless: instance.headless });
+      } catch (error) {
+        await failInstance(instance, error);
+        continue;
       }
-      const browser = await browserType.launch({ headless: config.browser.headless });
       const abort = () => { void browser.close().catch(() => undefined); };
       options.signal?.addEventListener("abort", abort, { once: true });
       if (options.signal?.aborted) abort();
       try {
-        const sharedContext = config.isolate ? undefined : await browser.newContext();
+        if (options.signal?.aborted) break;
+        let sharedContext: PlaywrightContext | undefined;
+        if (!config.isolate) {
+          try {
+            sharedContext = await createContext(browser, instance, config.browser.trace !== "off");
+          } catch (error) {
+            await failInstance(instance, error);
+            continue;
+          }
+        }
         const ctx: FileRunContext = {
           config,
           server,
@@ -365,31 +450,13 @@ export async function runFilesInBrowser(
           origin,
           browser,
           sharedContext,
-          browserName,
+          instance,
           hasGlobalOnly,
         };
         try {
           for (const file of files) {
             if (options.signal?.aborted) break;
-            const result = await runFileInBrowser(ctx, file).catch(
-              (error): FileResult => ({
-                filepath: file,
-                results: [],
-                error: toError(error),
-                durationMs: 0,
-                durationBreakdown: {
-                  transformMs: 0,
-                  setupMs: 0,
-                  importMs: 0,
-                  testsMs: 0,
-                  environmentMs: 0,
-                },
-                browser: browserName,
-                ...(config.projectName ? { projectName: config.projectName } : {}),
-              }),
-            );
-            results.push(result);
-            await safeOnFileDone(onFileDone, result);
+            await record(await runFileInBrowser(ctx, file));
           }
         } finally {
           await sharedContext?.close().catch(() => undefined);

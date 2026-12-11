@@ -9,7 +9,7 @@ A Nasti-native testing framework for Node.js, DOM emulators and real browsers.
 Lightning reuses Nasti's TypeScript/JSX, ESM and module pipeline; Playwright powers
 its optional browser mode.
 
-**Requires Node.js >=22.12.0.** The compatibility target is Vitest **5.0.3**.
+**Requires Node.js >=22.12.0.** The compatibility target is Vitest **5.1.2**.
 This is a supported API subset, not an implementation of every Vitest/Jest feature.
 See [migration and compatibility](docs/migration.mdx), [路线图](ROADMAP.md), and the
 [English / 中文 documentation site](website/index.html).
@@ -38,6 +38,36 @@ test.for([[1, 2, 3], [2, 3, 5]] as const)("sum %i + %i", ([a, b, sum], { expect 
 
 Bare `lightning` watches when standard input is a terminal and runs once otherwise.
 Use `run`, `watch`, `--watch` or `--no-watch` to choose explicitly.
+
+### Test UI
+
+In a project that has `@lightning-js/lightning` installed:
+
+```sh
+pnpm exec lightning --ui            # start a live watch session
+pnpm exec lightning --ui --no-open  # print the URL without opening a browser
+pnpm exec lightning --ui --browser  # inspect Browser Mode results in the same UI
+```
+
+Open the full loopback URL printed by Lightning. Search files or test names,
+filter by status, inspect errors and retry attempts, and rerun all, failed, or
+selected files. You can also explicitly update snapshots. The UI ships with
+Lightning and supports all seven [Zixiao UI Kits](https://github.com/zixiao-labs/ui-kit)
+styles, all nine palette presets (plus Zixiao's optimized dark variant), and
+light, dark, or system mode. No extra UI package or Playwright installation
+is needed for Node tests.
+
+From a fresh checkout of this repository, preview the UI with the bundled
+example instead. `pnpm exec lightning` does not find the repository's own CLI:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev:ui --no-open
+```
+
+The example includes one intentionally failing test to demonstrate the failure
+view. To run the locally built CLI against a different root, use
+`node bin/lightning.mjs --root <path> --ui`.
 
 ### Agent skill
 
@@ -76,7 +106,9 @@ document and JUnit contains all project results. Configure reporters/output path
 at the root. Coverage reports remain project-root-relative. Benchmark comparison
 and baseline output paths use the root config's `root`; one baseline contains
 results from all projects.
-Watch one project at a time with `--project`.
+Watch can run multiple Node and Browser Mode projects in one session. Use
+`--project` to restrict the scope. Node watch keeps a warm module runner and
+does not provide the process/thread isolation of a one-shot run.
 The default reporter's `Duration` line includes transform, setup, import, test and
 environment timings. These are accumulated phase measurements, not a wall-time
 partition, so they can exceed the total when work overlaps or runs concurrently.
@@ -99,6 +131,9 @@ partition, so they can exceed the total when work overlaps or runs concurrently.
   `--update`; `vi.fn`, spies, basic fake timers, stubs and factory module mocks.
 - Vitest 5 conditional mocks: `vi.when(mock).calledWith(...).thenReturn(...)`,
   promise/throw actions, finite actions, disposal, and `toHaveBeenExhausted`.
+- `vi.waitFor` and `vi.waitUntil` accept a timeout, interval, and diagnostic message.
+- `lightning run --last-failed` selects files that failed in their most recent
+  recorded one-shot run. Retrying a selected file runs the whole file.
 
 With `globals: true`, APIs are installed for a file and previous descriptors are
 restored afterwards. For editor type support:
@@ -123,9 +158,12 @@ pnpm exec lightning watch --browser
 Set `test.environment` to `node`, `jsdom`, `happy-dom` or `edge-runtime`.
 `// @lightning-environment jsdom` overrides the environment for one file.
 
-Browser config uses `test.browser: { enabled: true, browsers: ["chromium"],
-headless: true }`. Chromium, Firefox and WebKit can be selected with
-`--browser-name`; corresponding browser binaries must be installed.
+Configure `test.browser.instances` for named setups with individual viewports
+and headless settings. The `browsers: ["chromium"]` shorthand still works.
+Chromium, Firefox and WebKit can be selected with `--browser-name`; corresponding
+browser binaries must be installed. Set `traceView: "failure-only"` to write
+native Playwright trace archives for failed files. Open them with
+`pnpm exec playwright show-trace <file.zip>`.
 
 `render`, `cleanup` and asynchronous `userEvent` come from
 `@lightning-js/lightning/browser`. **Always await interactions.** Browser mode

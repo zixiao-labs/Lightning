@@ -1,11 +1,8 @@
 /**
  * The `/__lightning__` HTTP surface browser mode adds to the Nasti dev server.
  *
- * Nasti's `createWsHotChannel` is send-only in 2.0.2 (incoming ws messages are
- * never dispatched and `setInvokeHandler` is a no-op), so results come back
- * over a plain POST instead of the hot channel. The handler is appended to the
- * server's connect stack: the transform middleware only touches GET module
- * requests and sirv only GET/HEAD files, so these routes fall through cleanly.
+ * Results come back over a plain POST, independently of Nasti's HMR channel.
+ * Mount these routes ahead of the application's dev middleware.
  *
  * Routes (relative to the `/__lightning__` mount):
  *   GET  /?token=…       → tester page (inline entry script)
@@ -35,6 +32,7 @@ export interface BrowserResultMessage {
   durationMs: number;
   durationBreakdown?: DurationBreakdown;
   results?: TestResult[];
+  partial?: boolean;
   error?: { message: string; stack?: string };
   snapshot?: { data: Record<string, string>; dirty: boolean };
   istanbulCoverage?: Record<string, unknown>;
@@ -77,7 +75,7 @@ export class BrowserTestHub {
     this.pending.delete(token);
   }
 
-  /** Connect-style handler; mount with `middlewares.use("/__lightning__", …)`. */
+  /** Connect-style handler, mounted on the Nasti devtools router. */
   readonly handler = (
     req: IncomingMessage,
     res: ServerResponse,
