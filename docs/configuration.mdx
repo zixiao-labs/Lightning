@@ -132,8 +132,9 @@ included in `dist/test-ui/NOTICE.md`. No Vitest UI code is vendored.
 
 `lightning run --last-failed` uses file-level history stored in
 `test-results/.last-failed-v1.json`. It respects normal file/project filters
-and does not select previously unseen files. The UI's **Rerun failed** action
-uses current watch-session results, not that on-disk history.
+and does not select previously unseen files. `.only` in a file outside the
+selected rerun does not affect it. The UI's **Rerun failed** action uses current
+watch-session results, not that on-disk history.
 
 ## Coverage
 

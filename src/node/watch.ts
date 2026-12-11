@@ -62,6 +62,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   let duration = 0;
   let running = false;
   let errors: string[] = [];
+  let previousGlobalOnly: boolean | undefined;
   const browserOnly = entries.every(({ config }) => config.browser.enabled);
 
   function coverageFailures() {
@@ -173,7 +174,16 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
         snapshotFiles.has(file) || selected.has(targets.get(file)!.id) || (visible.has(file) && (all || affected.has(file))));
       return { project, runner, targets, visible, files, changed, snapshotFiles, projectFiles: allFiles.length };
     }));
+    const focusCandidates = new Set(plans.flatMap(({ visible, files }) => [...visible, ...files]));
+    const hasGlobalOnly = await detectGlobalOnly([...focusCandidates]);
     if (signal.aborted) return;
+    // When focus changes, even unaffected files can move between runnable and skipped.
+    if (previousGlobalOnly !== undefined && previousGlobalOnly !== hasGlobalOnly) {
+      for (const plan of plans) {
+        const requested = new Set(plan.files);
+        plan.files = [...plan.targets.keys()].filter((file) => plan.visible.has(file) || requested.has(file));
+      }
+    }
     revision++;
     if (!all && plans.every(({ files }) => !files.length)) return;
     scheduled = plans.reduce((count, { runner: { config }, files }) => count + files.length
@@ -188,7 +198,6 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     try {
       if (clearScreen && process.stdout.isTTY) process.stdout.write("\x1Bc");
       const reporter = await createReporterManager(rootConfig);
-      const hasGlobalOnly = await detectGlobalOnly(plans.flatMap(({ visible, files }) => [...new Set([...visible, ...files])]));
       await reporter.onStart(scheduled, rootConfig.root);
       const results: FileResult[] = [];
       for (const { project, runner, targets, files, changed, snapshotFiles, projectFiles } of plans) {
@@ -231,6 +240,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       }
       duration = performance.now() - start;
       await reporter.onFinished(results, createRunSummary(results, duration));
+      previousGlobalOnly = hasGlobalOnly;
       process.stdout.write(browserOnly ? "\nBrowser watch ready\n" : "\nWatch ready\n");
     } finally {
       for (const { targets } of plans) for (const target of targets.values()) target.pending.clear();
@@ -318,13 +328,26 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       input.setRawMode(wasRaw ?? false);
       if (!wasFlowing) input.pause();
     }
+    let shutdownFailed = false;
+    async function closeResource(label: string, close: () => Promise<void>) {
+      try {
+        await close();
+      } catch (error) {
+        shutdownFailed = true;
+        console.error(`[lightning] Could not close ${label}:`, error);
+      }
+    }
     try {
-      await closeWatch(active, () => Promise.all([ui?.close(), ...projects.map(({ runner }) => runner.close())]));
+      await closeWatch(active, () => Promise.all([
+        ...(ui ? [closeResource("Test UI", ui.close)] : []),
+        ...projects.map(({ runner }) =>
+          closeResource(`watch project '${runner.config.projectName ?? runner.config.root}'`, runner.close)),
+      ]));
     } finally {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
     }
-    process.exitCode = errors.length || lastResults().some(fileFailed) ? 1 : 0;
+    process.exitCode = shutdownFailed || errors.length || lastResults().some(fileFailed) ? 1 : 0;
     process.stdout.write(browserOnly ? "\n⚡️ Lightning browser watch stopped\n" : "\n⚡️ Lightning watch stopped\n");
   }
 }

@@ -78,12 +78,12 @@ export async function runTests(
         : [],
     };
   }));
-  const hasGlobalOnly = await detectGlobalOnly(shards.flatMap((plan) => plan.files));
   const plans = overrides.lastFailed && history ? shards.map((entry) => ({
     ...entry,
     files: history.select(entry.config, entry.files),
     typeFiles: history.select(entry.config, entry.typeFiles, true),
   })) : shards;
+  const hasGlobalOnly = await detectGlobalOnly(plans.flatMap((plan) => plan.files));
   await reporter.onStart(plans.reduce((count, plan) => count + plan.files.length * (plan.config.browser.enabled ? plan.config.browser.instances.length : 1) + plan.typeFiles.length, 0), rootConfig.root);
   const start = performance.now();
   const files: FileResult[] = [];

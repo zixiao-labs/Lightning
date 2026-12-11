@@ -40,6 +40,41 @@ const config = (options) => `export default ${JSON.stringify(options)};`;
 const simple = 'import {test,expect} from "vitest"; test("works",()=>expect(2).toBe(2));';
 const broken = 'import {test} from "vitest"; test("broken",()=>{throw new Error("broken")});';
 
+// Test the real Nasti HTTP contract without requiring browser binaries:
+// fetch the requested spec and report its load status using the page protocol.
+const playwrightFixture = {
+  "node_modules/playwright/package.json": '{"type":"module","exports":"./index.mjs"}',
+  "node_modules/playwright/index.mjs": `
+    const close = async () => {};
+    export const chromium = { async launch() { return {
+      close,
+      async newContext() { return {
+        close,
+        async newPage() { return {
+          close, on() {}, async exposeBinding() {},
+          async goto(address) {
+            const tester = new URL(address);
+            const page = await fetch(tester);
+            if (!page.ok) throw new Error("Tester HTTP " + page.status);
+            await page.text();
+            const run = await fetch(new URL("config" + tester.search, tester)).then(response => response.json());
+            const spec = await fetch(new URL(run.testUrl, tester));
+            await spec.text();
+            const result = await fetch(new URL("result", tester), {
+              method: "POST",
+              body: JSON.stringify({ token: tester.searchParams.get("token"), durationMs: 0,
+                ...(spec.ok ? { results: [{ fullName: "fixture loaded", state: "pass", durationMs: 0 }] }
+                  : { error: { message: "Spec HTTP " + spec.status } }) }),
+            });
+            if (!result.ok) throw new Error("Result HTTP " + result.status);
+          },
+        }; },
+      }; },
+    }; } };
+    export const firefox = { async launch() { throw new Error("fixture Firefox binary missing"); } };
+  `,
+};
+
 test("last-failed is scoped to known failures, preserves another file's history, and clears a fixed spec", { timeout: 60000 }, async (t) => {
   const dir = await fixture(t, { "a.test.ts": broken, "b.test.ts": broken, "unrelated.test.ts": simple });
   const report = async (...flags) => {
@@ -68,6 +103,18 @@ test("last-failed keeps shard membership, ignores focus on another shard, and ov
   assert.equal(JSON.parse(second.stdout).files[0].results[0].state, "fail");
   assert.match((await cli(dir, ["--last-failed"], "watch")).stderr, /run-only/);
   assert.match((await cli(dir, ["--last-failed", "--ui"])).stderr, /run-only/);
+});
+
+test("--last-failed ignores focus in a passing file excluded from the rerun", async (t) => {
+  const dir = await fixture(t, { "a.test.ts": simple, "b.test.ts": broken });
+  const flags = ["--reporter", "json", "--pool", "inline"];
+  assert.equal((await cli(dir, flags)).code, 1);
+  await writeFile(path.join(dir, "a.test.ts"), simple.replace("test(", "test.only("));
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 1, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath, results }) => [
+    path.basename(filepath), results[0].state,
+  ]), [["b.test.ts", "fail"]]);
 });
 
 test("runtime-only focus does not clear a previous failure", async (t) => {
@@ -223,6 +270,25 @@ test("browser history does not reuse Node runtime failures but still selects typ
   assert.deepEqual(JSON.parse(second.stdout).files.map((file) => path.basename(file.filepath)), ["types.test-d.ts"]);
 });
 
+test("--last-failed remembers a Browser Mode load error under the discovered path and instance", async (t) => {
+  const dir = await fixture(t, {
+    ...playwrightFixture,
+    "lightning.config.mjs": config({ test: {
+      browser: { enabled: true, instances: [{ browser: "chromium", name: "desk" }] },
+    } }),
+    "bad.test.ts": "export const = ;",
+    "good.test.ts": simple,
+  });
+  const flags = ["--reporter", "json"];
+  const first = await cli(dir, flags);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(JSON.parse(first.stdout).files.length, 2);
+  const rerun = await cli(dir, [...flags, "--last-failed"]);
+  assert.equal(rerun.code, 1, rerun.stdout + rerun.stderr);
+  assert.deepEqual(JSON.parse(rerun.stdout).files.map(({ filepath, browserInstance, error }) =>
+    [path.normalize(filepath), browserInstance, error?.message]), [[path.join(dir, "bad.test.ts"), "desk", "Spec HTTP 500"]]);
+});
+
 test("POSIX filename filters preserve literal backslashes in a spec path", { skip: process.platform === "win32" }, async (t) => {
   const file = "odd\\name.test.ts";
   const dir = await fixture(t, { [file]: simple, "odd/name.test.ts": broken });
@@ -316,6 +382,93 @@ function startWatch(t, dir) {
   };
 }
 
+test("watch reruns unaffected files when global focus changes", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const focused = simple.replace("test(", "test.only(");
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { reporters: [{ onFinished(files) {
+      console.log("STATES " + files.map(file => file.results[0]?.state).join(","));
+    } }] } };`,
+    "a.test.ts": focused, "b.test.ts": broken,
+  });
+  const run = startWatch(t, dir);
+  const completed = (output) => (output.match(/Watch ready/g) ?? []).length;
+  const states = () => [...run.output().matchAll(/STATES (.+)/g)].map(([, value]) => value);
+  await run.waitFor((output) => completed(output) === 1);
+  assert.deepEqual(states(), ["pass,skip"]);
+  await writeFile(path.join(dir, "a.test.ts"), simple);
+  await run.waitFor((output) => completed(output) === 2);
+  assert.deepEqual(states(), ["pass,skip", "pass,fail"]);
+  await writeFile(path.join(dir, "a.test.ts"), focused);
+  await run.waitFor((output) => completed(output) === 3);
+  assert.deepEqual(states(), ["pass,skip", "pass,fail", "pass,skip"]);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [0, null]);
+});
+
+test("watch reports a failed browser launch without losing earlier instances or later projects", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    ...playwrightFixture,
+    "lightning.config.mjs": config({ test: { ui: true, projects: [
+      { test: { name: "browser", include: ["browser.test.ts"], browser: {
+        enabled: true, instances: [{ browser: "chromium" }, { browser: "firefox" }],
+      } } },
+      { test: { name: "node", include: ["node.test.ts"] } },
+    ] } }),
+    "browser.test.ts": simple, "node.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("Watch ready"));
+  const url = new URL(/Lightning Test UI: (\S+)/.exec(run.output())[1]);
+  const response = await fetch(new URL("/api/state", url), { headers: { Authorization: `Bearer ${url.hash.slice(1)}` } });
+  assert.equal(response.status, 200);
+  const view = await response.json();
+  assert.deepEqual(view.files.map(({ project, instance, state }) => [project, instance, state]), [
+    ["browser", "chromium", "pass"], ["browser", "firefox", "fail"], ["node", undefined, "pass"],
+  ]);
+  assert.match(view.files[1].errors[0].message, /fixture Firefox binary missing/);
+  assert.equal(view.completed, view.scheduled);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [1, null]);
+});
+
+test("watch reloads shared Node imports changed while the previous round is still running", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `import path from "node:path";
+      export default { plugins: [{ name: "observe-change", configureServer(server) {
+        server.watcher.on("change", file => {
+          if (path.basename(file) === "shared.ts") console.log("SHARED_CHANGED");
+        });
+      } }] };`,
+    "shared.ts": "export const value = 1;",
+    "a.test.ts": `import { existsSync } from "node:fs"; import { setTimeout } from "node:timers/promises";
+      import { test } from "vitest"; import { value } from "./shared.ts";
+      const marker = new URL("./node_modules/release-round", import.meta.url);
+      test("pause after importing", async () => {
+        console.log("A_VALUE=" + value);
+        while (!existsSync(marker)) await setTimeout(20);
+      });`,
+    "b.test.ts": `import { test } from "vitest"; import { value } from "./shared.ts";
+      test("import after A", () => console.log("B_VALUE=" + value));`,
+  });
+  // Keep the release marker outside the watched project sources.
+  const marker = path.join(dir, "node_modules", "release-round");
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("A_VALUE=1"));
+  await writeFile(path.join(dir, "shared.ts"), "export const value = 2;");
+  await run.waitFor((output) => output.includes("SHARED_CHANGED"));
+  await writeFile(marker, "");
+  await run.waitFor((output) => (output.match(/Watch ready/g) ?? []).length >= 2);
+  assert.deepEqual(run.output().match(/[AB]_VALUE=\d+/g), ["A_VALUE=1", "B_VALUE=2", "A_VALUE=2", "B_VALUE=2"]);
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [0, null]);
+});
+
 test("watch keeps each project's last full coverage verdict across partial reruns", {
   timeout: 25000, skip: process.platform === "win32",
 }, async (t) => {
@@ -380,6 +533,31 @@ test("SIGTERM closes watch even if Node module evaluation never resolves", {
   await run.waitFor((output) => output.includes("import started"));
   run.child.kill("SIGTERM");
   await run.waitFor((output) => output.includes("Watch shutdown timed out"));
+  assert.deepEqual(await run.exited, [1, null]);
+});
+
+test("watch's shutdown deadline still applies when one project rejects and another hangs", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `export default { test: { projects: [
+      { test: { name: "rejects" }, plugins: [{ name: "reject-close", closeServer() {
+        throw new Error("fixture close rejected");
+      } }] },
+      { test: { name: "hangs" }, plugins: [{ name: "hang-close", closeServer() {
+        console.log("HANGING_CLOSE");
+        setInterval(() => {}, 1000);
+        return new Promise(() => {});
+      } }] },
+    ] } };`,
+    "a.test.ts": simple,
+  });
+  const run = startWatch(t, dir);
+  await run.waitFor((output) => output.includes("Watch ready"));
+  run.child.kill("SIGTERM");
+  await run.waitFor((output) => output.includes("Watch shutdown timed out"));
+  assert.match(run.output(), /HANGING_CLOSE/);
+  assert.match(run.output(), /Could not close watch project 'rejects'.*fixture close rejected/);
   assert.deepEqual(await run.exited, [1, null]);
 });
 

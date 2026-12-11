@@ -377,6 +377,29 @@ export async function runFilesInBrowser(options: BrowserPoolOptions): Promise<Fi
     plugins: [createBrowserApiPlugin(), ...(config.nasti.plugins ?? [])],
   });
 
+  async function record(result: FileResult) {
+    if (options.signal?.aborted) return;
+    results.push(result);
+    await onFileDone(result);
+  }
+
+  // No file ran on this instance, but every scheduled target needs a result.
+  // Preserve the results from other instances and let the workspace continue.
+  async function failInstance(instance: Instance, error: unknown) {
+    for (const file of files) {
+      if (options.signal?.aborted) return;
+      await record({
+        filepath: file,
+        results: [],
+        error: toError(error),
+        durationMs: 0,
+        browser: instance.browser,
+        browserInstance: instance.name,
+        ...(config.projectName ? { projectName: config.projectName } : {}),
+      });
+    }
+  }
+
   try {
     await prepareTransformTiming(server, "client");
     // Port 0 → OS-assigned; Nasti records the actual port on its config.
@@ -387,22 +410,39 @@ export async function runFilesInBrowser(options: BrowserPoolOptions): Promise<Fi
     const port = server.config.server.port;
     const origin = `http://127.0.0.1:${port}`;
 
-    const playwright = await loadPlaywrightModule(config.root);
+    let playwright: Awaited<ReturnType<typeof loadPlaywrightModule>>;
+    try {
+      playwright = await loadPlaywrightModule(config.root);
+    } catch (error) {
+      for (const instance of config.browser.instances) await failInstance(instance, error);
+      return results;
+    }
 
     for (const instance of config.browser.instances) {
       if (options.signal?.aborted) break;
-      const browserName = instance.browser;
-      const browserType = playwright[browserName];
-      if (!browserType) {
-        throw new Error(`Playwright does not expose a "${browserName}" browser`);
+      let browser: PlaywrightBrowser;
+      try {
+        const browserType = playwright[instance.browser];
+        if (!browserType) throw new Error(`Playwright does not expose a "${instance.browser}" browser`);
+        browser = await browserType.launch({ headless: instance.headless });
+      } catch (error) {
+        await failInstance(instance, error);
+        continue;
       }
-      const browser = await browserType.launch({ headless: instance.headless });
       const abort = () => { void browser.close().catch(() => undefined); };
       options.signal?.addEventListener("abort", abort, { once: true });
       if (options.signal?.aborted) abort();
       try {
         if (options.signal?.aborted) break;
-        const sharedContext = config.isolate ? undefined : await createContext(browser, instance, config.browser.trace !== "off");
+        let sharedContext: PlaywrightContext | undefined;
+        if (!config.isolate) {
+          try {
+            sharedContext = await createContext(browser, instance, config.browser.trace !== "off");
+          } catch (error) {
+            await failInstance(instance, error);
+            continue;
+          }
+        }
         const ctx: FileRunContext = {
           config,
           server,
@@ -416,10 +456,7 @@ export async function runFilesInBrowser(options: BrowserPoolOptions): Promise<Fi
         try {
           for (const file of files) {
             if (options.signal?.aborted) break;
-            const result = await runFileInBrowser(ctx, file);
-            if (options.signal?.aborted) break;
-            results.push(result);
-            await onFileDone(result);
+            await record(await runFileInBrowser(ctx, file));
           }
         } finally {
           await sharedContext?.close().catch(() => undefined);
