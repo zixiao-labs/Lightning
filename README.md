@@ -247,6 +247,19 @@ Measurements are serial. A throughput loss exceeding the threshold fails the run
 Compare on controlled hardware; normal timing noise is not a correctness guarantee.
 This is not Vitest 5's full interleaved/custom-provider benchmark implementation.
 
+### Compare test runners
+
+To measure the CLI itself rather than a function under test, see the
+[Lightning / Vitest / Jest runner benchmarks](benchmarks/README.md).
+They check identical TypeScript workloads and report wall time and estimated
+monthly CI and focused-rerun hours, including slowdowns.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --dir benchmarks install --frozen-lockfile
+pnpm bench:runners
+```
+
 ## Releases
 
 See the [v3.1.0 Release Notes](https://github.com/zixiao-labs/Lightning/blob/v3.1.0/docs/releases/v3.1.0.md)
