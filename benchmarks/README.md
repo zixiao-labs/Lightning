@@ -76,3 +76,63 @@ The percentage is `100 * deltaMs / baselineMedianMs`. **Negative means slower.**
 Use timings from the target CI machine for CI estimates and from a developer
 machine for focused reruns. Neither forecast measures a migration of an existing
 suite; scale by observed run counts, not by assuming linear cost per test.
+
+## Reference measurements and optimization priorities
+
+These are synthetic workloads, not a ranking for every project.
+The initial measurements used Lightning 3.3.0, Vitest 5.1.2 with Vite 8.4.3
+and Jest 30.5.2 with SWC 1.16.30. Times are **median milliseconds** with a
+two-worker cap. Compare on the same machine before and after an optimization.
+
+### CI runner time
+
+[GitHub Actions run 49294457552](https://github.com/zixiao-labs/Lightning/actions/runs/49294457552),
+Ubuntu x64, AMD EPYC 9V74, Node 24.22.3, six samples per cell. The last two
+columns are hours saved per 1,000 invocations. **All four cost extra time.**
+
+| Scenario | Lightning | Vitest | Jest | vs Vitest | vs Jest |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `dense` | 761.2 | 396.6 | 376.8 | −0.101 h | −0.107 h |
+| `spread` | 2,620.7 | 1,199.3 | 682.9 | −0.395 h | −0.538 h |
+| `imports` | 2,667.3 | 1,256.3 | 696.9 | −0.392 h | −0.547 h |
+| `assertions` | 803.7 | 460.5 | 673.6 | −0.095 h | −0.036 h |
+
+For a volume example, 26 of this repository's 27 CI runs from 2026-11-14
+through 2026-12-13 reached the primary test step on both Node versions.
+Counting that step only gives 52 invocations. If each resembled `imports`,
+Lightning would take **73 s more than Vitest** or **102 s more than Jest**
+over those 30 days. This uses the Node 24 sample for both jobs; it is not a
+replay of the repository's own tests or a change to its actual CI bill.
+
+### Developer feedback
+
+Apple M1 Pro, macOS arm64, Node 24.15.0, nine samples per cell. The last
+two columns show minutes saved across 6,000 edits, **not per developer**.
+
+| Workflow | Lightning | Vitest | Jest | vs Vitest | vs Jest |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `focused` | 555.3 | 293.4 | 271.4 | −26.2 min | −28.4 min |
+| `watch` | 112.8 | 223.8 | 247.8 | +11.1 min | +13.5 min |
+
+The same edit is faster in Lightning's live watcher but slower when restarting
+the CLI. At 80% watch / 20% fresh CLI, that is about **3.6 min vs Vitest**
+or **5.1 min vs Jest** saved per team per month. Ignoring session startup,
+break-even requires about 70% watch use vs Vitest or 68% vs Jest.
+
+### Where to optimize first
+
+1. **Profile per-file startup before changing matchers.** On the same Mac,
+   `dense` → `spread` added 1,297 ms to Lightning; `spread` → `imports` added
+   64 ms and `dense` → `assertions` added 39 ms. In a separate serial control
+   (`spread`, `--maxWorkers=1`, six samples after warmup), Lightning took
+   3,120 ms with `--pool threads` vs 423 ms with `--pool inline`. Inline has
+   different isolation and is **not** used in the savings estimates.
+   Instrument [worker creation and teardown](../src/node/pool.ts) and
+   [per-worker config and server initialization](../src/runtime/worker.ts).
+   Test whether setup can be amortized **without** leaking module or global
+   state between files. Remeasure `spread` and `imports` together.
+2. **Separate cold CLI cost from execution.** In `focused`, Lightning reported
+   only 9.4 ms of import and 1.5 ms of test execution against 555 ms elapsed.
+   Profile CLI imports and worker bootstrap before optimizing test bodies.
+   Keep `watch` as a separate check on edit latency; it includes the
+   [100 ms change debounce](../src/node/watch.ts), not just test execution.
