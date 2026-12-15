@@ -1,4 +1,6 @@
 /node_modules
+/benchmarks/node_modules
+/benchmarks/.run-*
 /.idea
 /dist
 /build

@@ -1,0 +1,4 @@
+# Keep competing runners out of the framework's install and module resolution.
+autoInstallPeers: false
+allowBuilds:
+  '@swc/core': false

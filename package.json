@@ -61,6 +61,7 @@
   ],
   "scripts": {
     "build": "tsdown",
+    "bench:runners": "pnpm build && node benchmarks/run.mjs",
     "dev:ui": "pnpm build && node bin/lightning.mjs --root playground/basic --ui",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node bin/lightning.mjs run --root .",
