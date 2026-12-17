@@ -83,6 +83,63 @@ check("scoped asymmetric matchers retain their fields and native methods", async
   assert.equal(results[0]?.state, "pass", results[0]?.error?.message);
 });
 
+check("detached matchers retain the correct input, negation and assertion scope", async () => {
+  const results = await run(() => {
+    test("detached", async ({ expect: local }) => {
+      const first = expect(1);
+      const { toBe } = first;
+      const { toBe: notTwo } = local(1).not;
+      assert.equal(first.toBe, toBe);
+      assert.notEqual(expect(2).toBe, toBe);
+      local.setState({ expected: 5 });
+      await Promise.resolve();
+      toBe(1);
+      notTwo(2);
+      const { toHaveProperty } = local({ value: 42 });
+      toHaveProperty("value");
+      local({ value: 42 }).not.toHaveProperty("value", undefined);
+      await local(Promise.resolve(3)).resolves.not.toBe(2);
+      assert.equal(expect.getState().count, 5);
+    });
+    test("detached soft", () => {
+      const { toBe } = expect.soft(1);
+      toBe(2);
+      assert.equal(expect.getState().softErrors.length, 1);
+    });
+  });
+  assert.deepEqual(results.map(result => result.state), ["pass", "fail"]);
+  assert.match(results[1]?.error?.message ?? "", /expected 1 to be 2/);
+});
+
+check("custom matchers can shadow built-ins without changing existing chains", async () => {
+  // Keep the override local to this check rather than replacing toBeNull for the suite.
+  const moduleURL = new URL("../expect/index.ts?extensions", import.meta.url);
+  const { expect } = await import(moduleURL.href) as typeof import("../expect/index.ts");
+  const results = await run(() => {
+    test("extensions", async () => {
+      const original = expect(null);
+      expect.extend({
+        toBeNull(actual) {
+          return { pass: actual === "nil", message: () => "expected nil" };
+        },
+      });
+      const shadow = expect("nil");
+      expect.extend({
+        async toBeNull(actual) {
+          return { pass: actual === "empty", message: () => "expected empty" };
+        },
+      });
+      expect.assertions(5);
+      original.toBeNull();
+      shadow.toBeNull();
+      await expect("nil").not.toBeNull();
+      await expect(Promise.resolve("empty")).resolves.toBeNull();
+      await expect.poll(() => "empty").toBeNull();
+    });
+  });
+  assert.equal(results[0]?.state, "pass", results[0]?.error?.message);
+});
+
 check("late assertions from a timed-out attempt cannot change the next test", async () => {
   const results = await run(() => {
     test("times out", { timeout: 3 }, async () => {
