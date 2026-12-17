@@ -4,3 +4,5 @@ allowBuilds:
   webgpu: false
 # Keep Playwright optional; CI installs browsers for the pinned dev version.
 autoInstallPeers: false
+minimumReleaseAgeExclude:
+  - '@nasti-toolchain/nasti@3.2.3'
