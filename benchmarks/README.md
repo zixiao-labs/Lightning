@@ -165,3 +165,23 @@ calls with Nasti 3.2.2 (median 14.64 ms each) and none with 3.2.3. The default
 coordinator does not start a Nasti server, so the 16 isolated workers each
 still queried `getconf OPEN_MAX` (median 2.40 ms). Do not add these overlapping
 times to the wall-time measurements. See the [profiling instructions](../README.md#profile-the-runner).
+
+### Dependency refresh: Nasti 3.3.0 and Rolldown 1.5.1
+
+We repeated the rotating comparison on the same Mac and Node version. These
+are fresh medians in ms, not additional samples for the table above. Compare
+`9492131` and the last column for the dependency refresh as a whole, **not**
+Nasti alone. Both use isolated threads and the default 100 ms watch debounce.
+
+| Workload | `0214194` (main) | `9492131` (optimized, Nasti 3.2.3) | Optimized, refreshed dependencies |
+| --- | ---: | ---: | ---: |
+| `dense` | 541.3 | 179.9 | 172.6 |
+| `spread` | 1,826.3 | 865.4 | 830.5 |
+| `imports` | 1,890.4 | 925.0 | 898.9 |
+| `assertions` | 575.9 | 191.1 | 185.0 |
+| `focused` | 551.9 | 187.5 | 182.4 |
+| `watch` | 118.8 | 117.5 | 119.3 |
+
+The five fresh-process medians fell another 2.7–4.1% after the dependency
+refresh. Watch latency was essentially unchanged. A separate `imports` probe
+still saw 16 `getconf` calls and no diagnostic reports on both optimized builds.
