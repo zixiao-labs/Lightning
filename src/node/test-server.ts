@@ -1,6 +1,6 @@
 import { createServer, NastiEnvironment } from "@nasti-toolchain/nasti";
 import type { ResolvedLightningConfig, V8CoverageScript } from "../types.ts";
-import { createCoverageSourceLoader, type CoverageSourceLoader } from "../coverage/nasti.ts";
+import type { CoverageSourceLoader } from "../coverage/nasti.ts";
 import { createCoverageReport } from "../coverage/index.ts";
 import { createOneShotServer } from "./one-shot-server.ts";
 
@@ -8,7 +8,9 @@ type TestServer = Awaited<ReturnType<typeof createServer>>;
 const loaders = new WeakMap<TestServer, CoverageSourceLoader>();
 
 export async function createTestServer(config: ResolvedLightningConfig, watch = false): Promise<TestServer> {
-  const loader = config.coverage.enabled && config.coverage.provider === "v8" ? createCoverageSourceLoader(config) : undefined;
+  const loader = config.coverage.enabled && config.coverage.provider === "v8"
+    ? (await import("../coverage/nasti.ts")).createCoverageSourceLoader(config)
+    : undefined;
   const nasti = loader
     ? { ...config.nasti, plugins: [...(config.nasti.plugins ?? []), loader.plugin] }
     : config.nasti;

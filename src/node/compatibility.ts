@@ -1,5 +1,3 @@
-import { parseSync } from "rolldown/utils";
-import MagicString from "magic-string";
 import type { NastiPlugin } from "@nasti-toolchain/nasti";
 
 export const COMPATIBILITY_ALIASES: Record<string, string> = {
@@ -10,13 +8,13 @@ export const COMPATIBILITY_ALIASES: Record<string, string> = {
 };
 
 /** Rewrite only import/export sources, not comments or ordinary string values. */
-export function rewriteCompatibilityImports(code: string, id: string): string {
-  return rewriteImportSources(code, id).code;
+export async function rewriteCompatibilityImports(code: string, id: string): Promise<string> {
+  return (await rewriteImportSources(code, id)).code;
 }
 
-export function rewriteImportSources(code: string, id: string, aliases: Record<string, string> = COMPATIBILITY_ALIASES) {
-  const source = new MagicString(code);
+export async function rewriteImportSources(code: string, id: string, aliases: Record<string, string> = COMPATIBILITY_ALIASES) {
   if (!Object.keys(aliases).some((alias) => code.includes(alias))) return { code, map: null };
+  const { parseSync } = await import("rolldown/utils");
   const result = parseSync(id, code);
   if (result.errors.length) throw new Error(`Cannot parse ${id}: ${result.errors[0]?.message}`);
   const edits: Array<{ start: number; end: number; value: string }> = [];
@@ -34,12 +32,15 @@ export function rewriteImportSources(code: string, id: string, aliases: Record<s
     Object.values(node).forEach(visit);
   }
   visit(result.program);
+  if (!edits.length) return { code, map: null };
+  const { default: MagicString } = await import("magic-string");
+  const source = new MagicString(code);
   for (const edit of edits.sort((a, b) => b.start - a.start)) {
     source.overwrite(edit.start, edit.end, edit.value);
   }
   return {
     code: source.toString(),
-    map: edits.length ? JSON.parse(source.generateMap({ source: id, includeContent: true, hires: true }).toString()) : null,
+    map: JSON.parse(source.generateMap({ source: id, includeContent: true, hires: true }).toString()),
   };
 }
 
@@ -47,9 +48,9 @@ export function createCompatibilityPlugin(): NastiPlugin {
   return {
     name: "lightning:compatibility",
     enforce: "pre",
-    transform(code, id) {
+    async transform(code, id) {
       if (!/\.[cm]?[jt]sx?$/.test(id.split("?")[0] ?? id)) return null;
-      const next = rewriteImportSources(code, id);
+      const next = await rewriteImportSources(code, id);
       return next.code === code ? null : next;
     },
   };

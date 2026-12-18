@@ -1,7 +1,6 @@
 import path from "node:path";
 import { createIstanbulCoverageReport } from "../coverage/istanbul.ts";
 import type { FileResult, ResolvedLightningConfig } from "../types.ts";
-import { reportCoverage } from "./test-server.ts";
 
 export async function reportRunCoverage(config: ResolvedLightningConfig, files: FileResult[], projectFiles: number) {
   if (!config.coverage.enabled) return { complete: false };
@@ -11,9 +10,13 @@ export async function reportRunCoverage(config: ResolvedLightningConfig, files: 
   const complete = files.length === expected && files.every((file) =>
     !file.error && !file.partial && (istanbul ? file.istanbulCoverage : file.coverage) !== undefined);
   const reportConfig = complete ? config : { ...config, coverage };
-  const report = istanbul
-    ? await createIstanbulCoverageReport(reportConfig, files.map((file) => file.istanbulCoverage ?? {}))
-    : await reportCoverage(reportConfig, files.flatMap((file) => file.coverage ?? []));
+  let report;
+  if (istanbul) {
+    report = await createIstanbulCoverageReport(reportConfig, files.map((file) => file.istanbulCoverage ?? {}));
+  } else {
+    const { reportCoverage } = await import("./test-server.ts");
+    report = await reportCoverage(reportConfig, files.flatMap((file) => file.coverage ?? []));
+  }
   const failure: FileResult | undefined = report.thresholdErrors.length
     ? { filepath: path.resolve(config.root, coverage.reportsDirectory), results: [], durationMs: 0,
       error: { message: report.thresholdErrors.join("\n") },

@@ -77,7 +77,7 @@ export function createCoverageSourceLoader(config: ResolvedLightningConfig): Cov
     const original = await readFile(file, "utf8");
     let compatibilityMap: SourceMap | undefined;
     if (input.code !== original) {
-      const rewritten = rewriteImportSources(original, file);
+      const rewritten = await rewriteImportSources(original, file);
       if (rewritten.code === input.code && rewritten.map) compatibilityMap = rewritten.map;
       else {
         throw new Error(`Cannot map coverage for ${file}: a Nasti load/transform plugin changed source without a recoverable map chain`);

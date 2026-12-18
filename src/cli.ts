@@ -10,9 +10,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cac } from "cac";
 import c from "tinyrainbow";
-import { runTests, runBenchmarkTests } from "./node/orchestrator.ts";
-import { watchTests } from "./node/watch.ts";
-import { resolveWorkspace, type ConfigOverrides } from "./config/resolve.ts";
+import type { ConfigOverrides } from "./config/resolve.ts";
 import type {
   BrowserName,
   CoverageProvider,
@@ -57,6 +55,7 @@ interface CliFlags {
   coverageReportsDirectory?: string;
   shard?: string;
   watch?: boolean;
+  watchDebounce?: string | number;
   ui?: boolean;
   open?: boolean;
   lastFailed?: boolean;
@@ -110,6 +109,8 @@ function toOverrides(flags: CliFlags): ConfigOverrides {
     o.testNamePattern = flags.testNamePattern;
   if (flags.globals !== undefined) o.globals = flags.globals;
   if (flags.ui !== undefined) o.ui = flags.ui;
+  const watchDebounce = toNumber(flags.watchDebounce, "--watch-debounce");
+  if (watchDebounce !== undefined) o.watchDebounce = watchDebounce;
   if (flags.open !== undefined) o.open = flags.open;
   if (flags.lastFailed !== undefined) o.lastFailed = flags.lastFailed;
   if (flags.reporter !== undefined) o.reporter = flags.reporter;
@@ -161,12 +162,15 @@ async function run(filters: string[], flags: CliFlags, mode: "auto" | "run" | "w
       }
       overrides.ui = false;
     }
+    const { resolveWorkspace } = await import("./config/resolve.ts");
     const workspace = mode === "bench" ? undefined : await resolveWorkspace(overrides);
     if (workspace && (mode === "watch" || (mode === "auto" && !flags.lastFailed
       && (flags.watch ?? (workspace.rootConfig.ui || Boolean(process.stdin.isTTY && !process.env.CI)))))) {
+      const { watchTests } = await import("./node/watch.ts");
       await watchTests({ workspace, fileFilters: filters, clearScreen: flags.clearScreen ?? true });
       return;
     }
+    const { runTests, runBenchmarkTests } = await import("./node/orchestrator.ts");
     const { summary } = await (mode === "bench"
       ? runBenchmarkTests(overrides, filters)
       : runTests(overrides, filters, workspace));
@@ -228,6 +232,7 @@ function withRunOnlyFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
 function withWatchFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return cmd
     .option("-w, --watch", "Rerun tests on file change (default in a TTY; use --no-watch to disable)")
+    .option("--watch-debounce <ms>", "Batch file changes before a watch rerun (default 100 ms)")
     .option("--ui", "Start the live Test UI (requires watch mode)")
     .option("--open", "Open the Test UI in the default browser; use --no-open to print the URL only")
     .option("--no-clearScreen", "Keep the terminal scrollback between reruns") as T;

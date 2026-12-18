@@ -51,12 +51,12 @@ export function createBrowserApiPlugin(): NastiPlugin {
         }
       });
     },
-    transform(code, id) {
+    async transform(code, id) {
       // Keep the exact URL identical even when Lightning is installed beneath
       // the project root (where Nasti would otherwise choose a root-relative
       // alias URL and create a second collector instance).
       if (!/\.[cm]?[jt]sx?$/.test(id.split("?")[0] ?? id)) return null;
-      const rewritten = rewriteImportSources(code, id, {
+      const rewritten = await rewriteImportSources(code, id, {
         "@lightning-js/lightning": LIGHTNING_API_URL,
         "@lightning-js/lightning/browser": LIGHTNING_API_URL,
         vitest: LIGHTNING_API_URL,

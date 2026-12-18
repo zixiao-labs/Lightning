@@ -101,6 +101,12 @@ contain nested projects. `--project unit` / `-p unit` selects a project; parent
 names select nested children. Legacy top-level `projects` and
 `poolOptions.maxWorkers` remain accepted.
 
+Lightning expands project globs and bundles each TypeScript config with its
+local helpers once per run. Isolated threads and forks evaluate the root config
+and the branch leading to their project, not sibling config files. Workers share
+compiled source, not plugin instances or test state. Edits to bundled helpers
+and changes to the list of projects take effect on the next invocation.
+
 Reporters run once for the whole invocation, so multi-project JSON is one valid
 document and JUnit contains all project results. Configure reporters/output paths
 at the root. Coverage reports remain project-root-relative. Benchmark comparison
@@ -109,6 +115,11 @@ results from all projects.
 Watch can run multiple Node and Browser Mode projects in one session. Use
 `--project` to restrict the scope. Node watch keeps a warm module runner and
 does not provide the process/thread isolation of a one-shot run.
+Watch batches filesystem changes for 100 ms by default. For faster feedback on
+single saves, set `test.watchDebounce` at the workspace root or run
+`lightning watch --watch-debounce 20`. The CLI flag takes precedence. A shorter
+delay can split a multi-file save into several runs; `0` schedules the next turn.
+
 The default reporter's `Duration` line includes transform, setup, import, test and
 environment timings. These are accumulated phase measurements, not a wall-time
 partition, so they can exceed the total when work overlaps or runs concurrently.
@@ -282,3 +293,26 @@ pnpm docs
 
 Wuling DevOps integration is **postponed by project decision** while Wuling is
 being rebuilt. No placeholder network endpoint or credential handling is shipped.
+
+### Profile the runner
+
+Use [Node's built-in profiler](https://nodejs.org/learn/getting-started/profiling)
+on the built CLI, not on `pnpm` or the build. For example, from this checkout:
+
+```sh
+pnpm build
+mkdir -p test-results
+profiles=$(mktemp -d "$PWD/test-results/profile-XXXXXX")
+node --cpu-prof --cpu-prof-dir="$profiles" bin/lightning.mjs run --root playground/basic math.test
+(
+  cd "$profiles" || exit 1
+  node --prof ../../bin/lightning.mjs run --root ../../playground/basic math.test
+  for log in isolate-*-v8.log; do node --prof-process "$log" > "$log.txt"; done
+)
+```
+
+In `CPU.<date>.<time>.<pid>.<tid>.<seq>.cpuprofile`, thread 0 is the coordinator.
+Inspect the other threads for module loading, collection and assertions. The
+tick logs are also per isolate; look for `worker.mjs` in their bottom-up stacks.
+Profiles can include source code and local paths. Keep them private and measure
+wall time separately without profiling flags.

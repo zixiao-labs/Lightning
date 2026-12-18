@@ -1,13 +1,8 @@
-import inspector from "node:inspector";
+import type inspector from "node:inspector";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { glob } from "tinyglobby";
-import v8ToIstanbul from "v8-to-istanbul";
-import libCoverage from "istanbul-lib-coverage";
 import type { CoverageMap } from "istanbul-lib-coverage";
-import libReport from "istanbul-lib-report";
-import reports from "istanbul-reports";
 import type { CoverageThresholds, ResolvedLightningConfig, V8CoverageScript } from "../types.ts";
 
 export interface PercentMetric { total: number; covered: number; pct: number }
@@ -38,6 +33,7 @@ export class CoverageSession {
   constructor(private readonly root: string = process.cwd()) {}
 
   async start(): Promise<void> {
+    const { default: inspector } = await import("node:inspector");
     const session = new inspector.Session();
     this.session = session;
     this.maps.clear();
@@ -127,6 +123,11 @@ export async function createCoverageReport(
   scripts: V8CoverageScript[],
   options: CoverageReportOptions = {},
 ): Promise<CoverageReportResult> {
+  const [{ default: v8ToIstanbul }, { default: libCoverage }, { glob }] = await Promise.all([
+    import("v8-to-istanbul"),
+    import("istanbul-lib-coverage"),
+    import("tinyglobby"),
+  ]);
   const included = await glob(config.coverage.include, {
     cwd: config.root, ignore: config.coverage.exclude, absolute: true, dot: false,
   });
@@ -179,7 +180,11 @@ export async function createCoverageReport(
 }
 
 /** Shared reporting boundary for both V8 conversion and Istanbul instrumentation. */
-export function writeCoverageReport(config: ResolvedLightningConfig, coverageMap: CoverageMap): CoverageReportResult {
+export async function writeCoverageReport(config: ResolvedLightningConfig, coverageMap: CoverageMap): Promise<CoverageReportResult> {
+  const [{ default: libReport }, { default: reports }] = await Promise.all([
+    import("istanbul-lib-report"),
+    import("istanbul-reports"),
+  ]);
   const summary = coverageMap.getCoverageSummary().data;
   const files = coverageMap.files().sort().map((file) => ({
     file, ...coverageMap.fileCoverageFor(file).toSummary().data,
