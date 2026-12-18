@@ -63,7 +63,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   let running = false;
   let errors: string[] = [];
   let previousGlobalOnly: boolean | undefined;
-  const focusByFile = new Map<string, boolean>();
+  const focusByFile = new Map<string, { version: string; focused: boolean }>();
   const browserOnly = entries.every(({ config }) => config.browser.enabled);
 
   function coverageFailures() {
@@ -256,8 +256,9 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   }
 
   function drain() {
-    if (!ready || signal.aborted || active
-      || (!requestAll && !snapshotScopes.length && !requests.size && !projects.some(({ runner }) => runner.dirty.size))) return;
+    if (!ready || signal.aborted || active) return;
+    const manual = requestAll || snapshotScopes.length || requests.size;
+    if (!manual && (timer || !projects.some(({ runner }) => runner.dirty.size))) return;
     active = run().catch((error) => {
       if (!signal.aborted) {
         errors.push(error instanceof Error ? error.message : String(error));
@@ -266,7 +267,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       }
     }).finally(() => {
       active = undefined;
-      if (!timer) drain();
+      drain();
     });
   }
 

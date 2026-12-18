@@ -189,6 +189,9 @@ export function fn<T extends AnyFunction = AnyFunction>(
   return mock;
 }
 
+// Only opt-in method getters can be evaluated without invoking arbitrary user code.
+export const lazyMethodGetters = new WeakSet<() => unknown>();
+
 export function spyOn<T extends object, K extends keyof T>(
   object: T,
   key: K,
@@ -206,10 +209,15 @@ export function spyOn<T extends object, K extends keyof T>(
     throw new Error(`vi.spyOn() could not find property "${String(key)}"`);
 
   const [owner, originalDescriptor] = descriptor;
+  const lazy = !accessor && owner !== object && originalDescriptor.get
+    && lazyMethodGetters.has(originalDescriptor.get);
+  const method = lazy
+    ? { value: object[key], writable: true, enumerable: true }
+    : originalDescriptor;
   const accessType = accessor ?? "value";
   const original =
     accessType === "value"
-      ? originalDescriptor.value
+      ? method.value
       : originalDescriptor[accessType];
 
   if (accessType === "value" && typeof original !== "function") {
@@ -223,7 +231,10 @@ export function spyOn<T extends object, K extends keyof T>(
     );
   }
 
-  const restore = () => Object.defineProperty(owner, key, originalDescriptor);
+  const restore = () => {
+    if (lazy) Reflect.deleteProperty(object, key);
+    else Object.defineProperty(owner, key, originalDescriptor);
+  };
   const mock = fn(typeof original === "function" ? original : undefined);
   const config = MOCK_CONFIGS.get(mock);
   if (config) {
@@ -233,13 +244,13 @@ export function spyOn<T extends object, K extends keyof T>(
   }
 
   const nextDescriptor: PropertyDescriptor = {
-    ...originalDescriptor,
+    ...method,
     configurable: true,
   };
   if (accessType === "get") nextDescriptor.get = mock;
   else if (accessType === "set") nextDescriptor.set = mock;
   else nextDescriptor.value = mock;
-  Object.defineProperty(owner, key, nextDescriptor);
+  Object.defineProperty(lazy ? object : owner, key, nextDescriptor);
   return mock;
 }
 

@@ -604,7 +604,11 @@ function workerConfig(loaded: LoadedConfig, route: ProjectStep[], projectName: s
   const bundles: ConfigBundles = {};
   for (const source of [root, ...route.map(step => step.match)]) {
     const file = source?.file;
-    if (file && loaded.bundles[file] !== undefined) bundles[file] = loaded.bundles[file];
+    if (!file) continue;
+    // Native imports read live helpers. Rebuild the entire branch in the worker
+    // rather than mixing them with discovery-time copies of the same helpers.
+    if (loaded.bundles[file] === undefined) return { root, route, bundles: {}, projectName };
+    bundles[file] = loaded.bundles[file];
   }
   return { root, route, bundles, projectName };
 }

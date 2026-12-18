@@ -1,7 +1,7 @@
 import { inspect } from "../utils/inspect.ts";
 import { deepEqual, isAsymmetricMatcher, type AsymmetricMatcherInterface } from "../utils/equality.ts";
 export { deepEqual, type AsymmetricMatcherInterface } from "../utils/equality.ts";
-import { isMockFunction } from "../mock/index.ts";
+import { isMockFunction, lazyMethodGetters } from "../mock/index.ts";
 import { isWhenChain } from "../mock/when.ts";
 import { getExecutionScope, withExecutionScope, type ExecutionScope } from "../runtime/context.ts";
 import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
@@ -900,11 +900,13 @@ class MatcherChain {
   }
 
   static install(name: string, matcher: MatcherMethod) {
+    function get(this: MatcherChain) {
+      return this.#bound[name] ??= matcher.bind(this.#input);
+    }
+    lazyMethodGetters.add(get);
     Object.defineProperty(this.prototype, name, {
       enumerable: true,
-      get(this: MatcherChain) {
-        return this.#bound[name] ??= matcher.bind(this.#input);
-      },
+      get,
       set(this: MatcherChain, value: Matchers[MatcherName]) {
         this.#bound[name] = value;
       },
