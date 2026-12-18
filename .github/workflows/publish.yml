@@ -25,3 +25,20 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm publish --provenance --access public --no-git-checks
+
+      - name: Refresh Context7 documentation
+        if: github.repository == 'zixiao-labs/Lightning'
+        env:
+          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
+        run: |
+          if [ -z "$CONTEXT7_API_KEY" ]; then
+            echo '::warning::Set CONTEXT7_API_KEY in the prod environment to enable Context7 refresh.'
+            exit 0
+          fi
+
+          if ! curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --header "Authorization: Bearer $CONTEXT7_API_KEY" \
+            --json '{"libraryName":"/zixiao-labs/lightning"}' \
+            https://context7.com/api/v1/refresh; then
+            echo '::warning::Context7 refresh failed after npm publish. Retry from the Context7 dashboard.'
+          fi

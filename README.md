@@ -276,6 +276,12 @@ pnpm bench:runners
 See the [v3.1.0 Release Notes](https://github.com/zixiao-labs/Lightning/blob/v3.1.0/docs/releases/v3.1.0.md)
 for changes and upgrade instructions, or browse [all releases](https://github.com/zixiao-labs/Lightning/releases).
 
+After a `v*` tag publishes successfully to npm, the release workflow requests a
+refresh of [Lightning on Context7](https://context7.com/zixiao-labs/lightning).
+Maintainers: store a [Context7 API key](https://context7.com/dashboard?tab=settings)
+as the `CONTEXT7_API_KEY` Actions secret in `prod`. A missing key or failed
+refresh produces a warning. Retry from Context7 rather than republishing the package.
+
 ## Development
 
 ```sh
