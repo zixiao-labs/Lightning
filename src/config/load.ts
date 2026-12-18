@@ -34,7 +34,7 @@ export async function importConfig(file: string, bundles?: ConfigBundles): Promi
 async function bundleConfig(file: string): Promise<string> {
   const [{ rolldown }, { transform }] = await Promise.all([
     import("rolldown"),
-    import("rolldown/experimental"),
+    import("rolldown/utils"),
   ]);
   const bundle = await rolldown({
     input: file,

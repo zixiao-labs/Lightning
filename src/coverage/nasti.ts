@@ -3,8 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildEnvDefine, loadEnv, ssrDefineOverrides, NastiEnvironment } from "@nasti-toolchain/nasti";
 import type { EnvironmentInstance, NastiPlugin, ResolvedConfig } from "@nasti-toolchain/nasti";
-import { transformSync } from "oxc-transform";
 import { moduleRunnerTransform } from "rolldown/experimental";
+import { transformSync } from "rolldown/utils";
 import remapping from "@jridgewell/remapping";
 import { decode, encode } from "@jridgewell/sourcemap-codec";
 import { glob } from "tinyglobby";
@@ -28,10 +28,9 @@ export interface CoverageSourceLoader {
 }
 
 /**
- * Nasti's SSR runner does not expose the OXC and module-runner maps. Keep
- * Lightning's compiler dependencies aligned with Nasti so we can recreate
- * those transforms, and accept their maps only when the complete generated
- * script matches inspector.
+ * Nasti's SSR runner does not expose the OXC and module-runner maps. Replay
+ * both transforms with the same Rolldown version as Nasti, and accept their
+ * maps only when the complete generated script matches inspector.
  * This adapter deliberately rejects upstream plugin rewrites: Nasti's post hook
  * cannot recover the discarded map chain, so pretending it maps raw TS is unsafe.
  */

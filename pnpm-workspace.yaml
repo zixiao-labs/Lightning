@@ -4,5 +4,8 @@ allowBuilds:
   webgpu: false
 # Keep Playwright optional; CI installs browsers for the pinned dev version.
 autoInstallPeers: false
+overrides:
+  # The UI kit's vgpu pins the vulnerable MCP server 2.0.0.
+  'vgpu@0.6.0>@modelcontextprotocol/server': 2.5.0
 minimumReleaseAgeExclude:
-  - '@nasti-toolchain/nasti@3.2.3'
+  - '@nasti-toolchain/nasti@3.3.0'
