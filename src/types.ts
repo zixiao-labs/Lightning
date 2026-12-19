@@ -282,6 +282,8 @@ export interface TestOptions {
   globals?: boolean;
   /** Enable the live Test UI in watch mode. */
   ui?: boolean;
+  /** Milliseconds to batch filesystem events before a watch rerun (workspace root, default 100). */
+  watchDebounce?: number;
   /** Open the Test UI in the default browser. Defaults to true in an interactive terminal. */
   open?: boolean;
   /** Default per-test timeout in ms. Default 5000. */
@@ -331,6 +333,7 @@ export interface ResolvedLightningConfig {
   outputFile?: string | Partial<Record<BuiltinReporter, string>>;
   globals: boolean;
   ui: boolean;
+  watchDebounce: number;
   open: boolean;
   testTimeout: number;
   testNamePattern?: RegExp;

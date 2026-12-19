@@ -8,7 +8,6 @@ import { existsSync } from "node:fs";
 import { availableParallelism, cpus } from "node:os";
 import path from "node:path";
 import { stat } from "node:fs/promises";
-import { glob } from "tinyglobby";
 import type {
   CoverageOptions,
   CoverageProvider,
@@ -16,6 +15,7 @@ import type {
   CoverageReporter,
   LightningConfig,
   ProjectConfig,
+  ProjectEntry,
   ReporterConfig,
   ResolvedLightningConfig,
   ShardOptions,
@@ -27,7 +27,7 @@ import { createMockTransformPlugin } from "../mock/index.ts";
 import { createCompatibilityPlugin } from "../node/compatibility.ts";
 import { mapJestConfig } from "./compat.ts";
 import { createIstanbulCoveragePlugin } from "../coverage/istanbul.ts";
-import { importConfig } from "./load.ts";
+import { importConfig, type ConfigBundles } from "./load.ts";
 import type {
   BrowserInstanceOptions,
   BrowserName,
@@ -73,6 +73,7 @@ export interface ConfigOverrides {
   config?: string;
   globals?: boolean;
   ui?: boolean;
+  watchDebounce?: number;
   open?: boolean;
   lastFailed?: boolean;
   testNamePattern?: string;
@@ -108,9 +109,28 @@ export interface ConfigOverrides {
   projectIndex?: number;
 }
 
-interface LoadedConfig {
+interface ConfigLocation {
   cwd: string;
+  file?: string;
+}
+
+// An inline project is addressed by its position in its parent's array. A
+// glob match also needs the exact location chosen during discovery.
+interface ProjectStep {
+  index: number;
+  match?: ConfigLocation & { pattern: string };
+}
+
+export interface WorkerConfig {
+  root: ConfigLocation;
+  route: ProjectStep[];
+  bundles: ConfigBundles;
+  projectName: string | undefined;
+}
+
+interface LoadedConfig extends ConfigLocation {
   config: LightningConfig;
+  bundles: ConfigBundles;
 }
 
 function displayName(name: TestOptions["name"]): string | undefined {
@@ -138,8 +158,9 @@ function findConfigFile(root: string, explicit?: string): string | undefined {
 
 async function loadConfigFile(
   file: string,
+  bundles: ConfigBundles,
 ): Promise<LightningConfig> {
-  const mod = await importConfig(file);
+  const mod = await importConfig(file, bundles);
   const config = await (mod.default ?? mod.config ?? {});
   if (!config || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`Config ${file} must export an object; config factory functions are not supported.`);
@@ -152,9 +173,12 @@ async function loadConfigFile(
 async function loadConfig(overrides: ConfigOverrides): Promise<LoadedConfig> {
   const cwd = path.resolve(overrides.root ?? process.cwd());
   const configFile = findConfigFile(cwd, overrides.config);
+  const bundles: ConfigBundles = {};
   return {
     cwd,
-    config: configFile ? await loadConfigFile(configFile) : {},
+    ...(configFile ? { file: configFile } : {}),
+    config: configFile ? await loadConfigFile(configFile, bundles) : {},
+    bundles,
   };
 }
 
@@ -427,6 +451,8 @@ function resolveOne(
     "maxWorkers", 1,
   );
   const pool = resolvePool(overrides.pool ?? fileTest.pool);
+  const watchDebounce = integerOption(overrides.watchDebounce ?? fileTest.watchDebounce ?? 100, "watchDebounce");
+  if (watchDebounce > 2_147_483_647) throw new Error("watchDebounce exceeds the maximum Node timer delay.");
   const tsconfig = overrides.tsconfig ?? fileTest.typecheck?.tsconfig;
   const outputFile = overrides.outputFile ?? fileTest.outputFile;
   const projectName = projectLabel(fileConfig, project, projectIndex);
@@ -454,6 +480,7 @@ function resolveOne(
     ...(outputFile ? { outputFile } : {}),
     globals: overrides.globals ?? fileTest.globals ?? false,
     ui: overrides.ui ?? fileTest.ui ?? false,
+    watchDebounce,
     open: overrides.open ?? fileTest.open ?? Boolean(process.stdin.isTTY && !process.env.CI),
     testTimeout: integerOption(overrides.testTimeout ?? fileTest.testTimeout ?? 5000, "testTimeout"),
     reporters: overrides.reporter
@@ -488,70 +515,112 @@ function resolveOne(
   return resolved;
 }
 
-/** Expand paths deterministically; workers reconstruct the same flattened index. */
-async function expandProjects(loaded: LoadedConfig): Promise<ProjectConfig[] | undefined> {
+async function discoverProjects(cwd: string, entries: ProjectEntry[]): Promise<ProjectStep[]> {
+  const steps: ProjectStep[] = [];
+  for (const [index, entry] of entries.entries()) {
+    if (typeof entry !== "string") {
+      if (!entry || typeof entry !== "object") throw new Error("Projects must be config objects or path/glob strings.");
+      steps.push({ index });
+      continue;
+    }
+    const { glob } = await import("tinyglobby");
+    const paths = await glob(entry, {
+      cwd, absolute: true, onlyFiles: false,
+      ignore: ["**/node_modules/**", "**/dist/**", "**/.git/**", "**/.nasti/**"],
+    });
+    const start = steps.length;
+    for (const matched of paths.sort()) {
+      const stats = await stat(matched);
+      if (stats.isDirectory()) {
+        const file = findConfigFile(matched);
+        steps.push({ index, match: { pattern: entry, cwd: matched, ...(file ? { file } : {}) } });
+      } else if (stats.isFile() && CONFIG_NAMES.includes(path.basename(matched))) {
+        steps.push({ index, match: { pattern: entry, cwd: path.dirname(matched), file: matched } });
+      }
+    }
+    if (steps.length === start) throw new Error(`Project path matched no files or directories: ${entry}`);
+  }
+  return steps;
+}
+
+interface ProjectLeaf {
+  project: ProjectConfig;
+  route: ProjectStep[];
+}
+
+/** The coordinator discovers every leaf. Workers replay one route through the same inheritance rules. */
+async function expandProjects(loaded: LoadedConfig, selected?: ProjectStep[]): Promise<ProjectLeaf[] | undefined> {
   const rootEntries = loaded.config.test?.projects ?? loaded.config.projects;
-  if (!rootEntries?.length) return undefined;
-  const leaves: ProjectConfig[] = [];
-  async function walk(base: LightningConfig, cwd: string, entries: NonNullable<LightningConfig["projects"]>, names: string[], stack: Set<string>): Promise<void> {
-    for (const entry of entries) {
-      let children: Array<{ config: ProjectConfig; cwd: string; path?: string }> = [];
-      if (typeof entry === "string") {
-        const paths = await glob(entry, {
-          cwd, absolute: true, onlyFiles: false,
-          ignore: ["**/node_modules/**", "**/dist/**", "**/.git/**", "**/.nasti/**"],
-        });
-        for (const matched of paths.sort()) {
-          const stats = await stat(matched);
-          const directory = stats.isDirectory();
-          if (!directory && (!stats.isFile() || !CONFIG_NAMES.includes(path.basename(matched)))) continue;
-          const file = directory ? findConfigFile(matched) : matched;
-          const childCwd = directory ? matched : path.dirname(matched);
-          const config = file ? await loadConfigFile(file) : {};
-          children.push({ config: { ...config, root: resolveRoot(childCwd, config.root) }, cwd: childCwd, ...(file ? { path: file } : {}) });
+  if (!rootEntries?.length && !selected?.length) return undefined;
+  const leaves: ProjectLeaf[] = [];
+  async function walk(base: LightningConfig, cwd: string, entries: ProjectEntry[], names: string[], route: ProjectStep[]): Promise<void> {
+    const steps = selected ? selected.slice(route.length, route.length + 1) : await discoverProjects(cwd, entries);
+    if (!steps.length) throw new Error(`Project structure changed after discovery in ${cwd}`);
+    for (const step of steps) {
+      const entry = entries[step.index];
+      const childCwd = step.match?.cwd ?? cwd;
+      let child: ProjectConfig;
+      if (step.match && entry === step.match.pattern) {
+        const file = step.match.file;
+        if (file && route.some(parent => parent.match?.file === file)) {
+          throw new Error(`Circular project configuration: ${file}`);
         }
-        if (!children.length) throw new Error(`Project path matched no files or directories: ${entry}`);
-      } else if (entry && typeof entry === "object") {
-        children = [{ config: entry, cwd }];
-      } else throw new Error("Projects must be config objects or path/glob strings.");
-      for (const child of children) {
-        if (child.path && stack.has(child.path)) throw new Error(`Circular project configuration: ${child.path}`);
-        const nextStack = new Set(stack);
-        if (child.path) nextStack.add(child.path);
-        const inherit = child.config.extends !== false;
-        const { test: _baseTest, projects: _baseProjects, ...baseNasti } = base;
-        const { test: _childTest, projects: _childProjects, extends: _extends, ...childNasti } = child.config;
-        const effective: ProjectConfig = {
-          ...(inherit ? baseNasti : {}),
-          ...childNasti,
-          root: resolveRoot(child.cwd, child.config.root ?? (inherit ? base.root : undefined)),
-          plugins: [...(inherit ? base.plugins ?? [] : []), ...(child.config.plugins ?? [])],
-          test: mergeTestOptions(inherit ? base.test : undefined, child.config.test),
-        };
-        delete effective.test!.projects;
-        const ownName = explicitProjectName(child.config);
-        const pathNames = ownName ? [...names, ownName] : names;
-        const nested = child.config.test?.projects ?? child.config.projects;
-        if (nested?.length) await walk(effective, child.cwd, nested, pathNames, nextStack);
-        else {
-          if (pathNames.length) effective.test!.name = pathNames.length === 1 ? pathNames[0]! : `${pathNames[0]} (${pathNames.slice(1).join(" > ")})`;
-          leaves.push(effective);
-        }
+        const config = file ? await loadConfigFile(file, loaded.bundles) : {};
+        child = { ...config, root: resolveRoot(childCwd, config.root) };
+      } else if (!step.match && entry && typeof entry === "object") {
+        child = entry;
+      } else {
+        throw new Error(`Project structure changed after discovery in ${cwd}`);
+      }
+      const inherit = child.extends !== false;
+      const { test: _baseTest, projects: _baseProjects, ...baseNasti } = base;
+      const { test: _childTest, projects: _childProjects, extends: _extends, ...childNasti } = child;
+      const effective: ProjectConfig = {
+        ...(inherit ? baseNasti : {}),
+        ...childNasti,
+        root: resolveRoot(childCwd, child.root ?? (inherit ? base.root : undefined)),
+        plugins: [...(inherit ? base.plugins ?? [] : []), ...(child.plugins ?? [])],
+        test: mergeTestOptions(inherit ? base.test : undefined, child.test),
+      };
+      delete effective.test!.projects;
+      const ownName = explicitProjectName(child);
+      const pathNames = ownName ? [...names, ownName] : names;
+      const nested = child.test?.projects ?? child.projects;
+      const next = [...route, step];
+      if (nested?.length) await walk(effective, childCwd, nested, pathNames, next);
+      else {
+        if (selected && next.length !== selected.length) throw new Error(`Project structure changed after discovery in ${childCwd}`);
+        if (pathNames.length) effective.test!.name = pathNames.length === 1 ? pathNames[0]! : `${pathNames[0]} (${pathNames.slice(1).join(" > ")})`;
+        leaves.push({ project: effective, route: next });
       }
     }
   }
-  await walk(loaded.config, loaded.cwd, rootEntries, [], new Set());
+  await walk(loaded.config, loaded.cwd, rootEntries ?? [], [], []);
   return leaves;
+}
+
+function workerConfig(loaded: LoadedConfig, route: ProjectStep[], projectName: string | undefined): WorkerConfig {
+  const root = { cwd: loaded.cwd, ...(loaded.file ? { file: loaded.file } : {}) };
+  const bundles: ConfigBundles = {};
+  for (const source of [root, ...route.map(step => step.match)]) {
+    const file = source?.file;
+    if (!file) continue;
+    // Native imports read live helpers. Rebuild the entire branch in the worker
+    // rather than mixing them with discovery-time copies of the same helpers.
+    if (loaded.bundles[file] === undefined) return { root, route, bundles: {}, projectName };
+    bundles[file] = loaded.bundles[file];
+  }
+  return { root, route, bundles, projectName };
 }
 
 async function resolveEntries(
   loaded: LoadedConfig,
   overrides: ConfigOverrides,
-): Promise<Array<{ config: ResolvedLightningConfig; overrides: ConfigOverrides }>> {
+) {
   const projects = await expandProjects(loaded);
-  const base = projects ? { cwd: loaded.cwd, config: {} } : loaded;
-  const candidates = (projects ?? [undefined]).map((project, index) => ({
-    project, index, name: projectLabel(base.config, project, projects ? index : undefined),
+  const base = projects ? { ...loaded, config: {} } : loaded;
+  const candidates = (projects ?? [{ project: undefined, route: [] }]).map(({ project, route }, index) => ({
+    project, route, index, name: projectLabel(base.config, project, projects ? index : undefined),
   }));
   let selected = candidates;
   if (overrides.projectIndex !== undefined) {
@@ -567,18 +636,25 @@ async function resolveEntries(
       if (!selected.length) throw new Error(`Unknown project: ${project}`);
     }
   }
-  return selected.map(({ project, index }) => ({
+  return selected.map(({ project, route, index, name }) => ({
     config: resolveOne(base, overrides, project, projects ? index : undefined),
     overrides: projects ? { ...overrides, projectIndex: index } : overrides,
+    workerConfig: workerConfig(loaded, route, name),
   }));
 }
 
-export async function resolveLightningConfigs(overrides: ConfigOverrides = {}) {
-  return resolveEntries(await loadConfig(overrides), overrides);
-}
-
-export async function resolveLightningConfig(overrides: ConfigOverrides = {}): Promise<ResolvedLightningConfig> {
-  return (await resolveLightningConfigs(overrides))[0]!.config;
+export async function resolveWorkerConfig(
+  overrides: ConfigOverrides,
+  { root, route, bundles, projectName }: WorkerConfig,
+): Promise<ResolvedLightningConfig> {
+  const config = root.file ? await loadConfigFile(root.file, bundles) : {};
+  const loaded = { ...root, config, bundles };
+  if (!route.length) return resolveOne(loaded, overrides, undefined, undefined);
+  const leaf = (await expandProjects(loaded, route))?.[0];
+  if (!leaf || projectLabel({}, leaf.project, overrides.projectIndex) !== projectName) {
+    throw new Error(`Project '${projectName}' changed after discovery in ${root.cwd}`);
+  }
+  return resolveOne({ ...loaded, config: {} }, overrides, leaf.project, overrides.projectIndex);
 }
 
 /** Root settings and project entries come from the same evaluation of the config. */

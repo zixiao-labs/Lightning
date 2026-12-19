@@ -1,11 +1,33 @@
-import { readFile } from "node:fs/promises";
-import { parseSync } from "rolldown/utils";
+import { readFile, stat } from "node:fs/promises";
+import { normalizePath } from "./path-utils.ts";
 
 /** Static focus detection must ignore comments and strings, and honor import aliases. */
-export async function detectGlobalOnly(files: string[], kind: "test" | "bench" = "test"): Promise<boolean> {
+export async function detectGlobalOnly(
+  files: string[],
+  kind: "test" | "bench" = "test",
+  cache?: Map<string, { version: string; focused: boolean }>,
+): Promise<boolean> {
   for (const file of files) {
+    const key = cache ? normalizePath(file) : file;
+    // Watch events can be lost, including in projects other than the one rerunning.
+    const info = cache && await stat(file, { bigint: true }).catch(() => undefined);
+    const version = info && `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    const cached = cache?.get(key);
+    if (cached && cached.version === version) {
+      if (cached.focused) return true;
+      continue;
+    }
+    // Read failures belong to the file runner. A missing parser must not silently disable focus.
+    const code = await readFile(file, "utf8").catch(() => undefined);
+    if (code === undefined) continue;
+    // Only rule out impossible matches. Identifiers and quoted keys can use escapes.
+    if (!code.includes("only") && !code.includes("\\")) {
+      if (version) cache?.set(key, { version, focused: false });
+      continue;
+    }
+    const { parseSync } = await import("rolldown/utils");
     try {
-      const { program, errors } = parseSync(file, await readFile(file, "utf8"));
+      const { program, errors } = parseSync(file, code);
       if (errors.length) continue; // The normal collector reports syntax errors.
       const names = new Map<string, string>(["test", "it", "describe", ...(kind === "bench" ? ["bench", "describeBench"] : [])].map((name) => [name, name]));
       const importedNames = new Set(names.keys());
@@ -53,9 +75,10 @@ export async function detectGlobalOnly(files: string[], kind: "test" | "bench" =
         Object.values(node).forEach(visit);
       }
       visit(program);
+      if (version) cache?.set(key, { version, focused });
       if (focused) return true;
     } catch {
-      // Read/import failures belong to the file runner, not the focus scan.
+      // The normal collector reports files the parser could not handle.
     }
   }
   return false;

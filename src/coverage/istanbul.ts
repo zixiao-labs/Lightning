@@ -1,14 +1,13 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { glob } from "tinyglobby";
-import { createInstrumenter } from "istanbul-lib-instrument";
-import libCoverage from "istanbul-lib-coverage";
 import type { CoverageMapData } from "istanbul-lib-coverage";
 import type { NastiPlugin } from "@nasti-toolchain/nasti";
 import type { ResolvedLightningConfig } from "../types.ts";
 import { writeCoverageReport } from "./index.ts";
 
-function instrumenter(file: string) {
+async function instrumenter(file: string) {
+  // Resolving a config registers the plugin, but only matching sources need Babel.
+  const { createInstrumenter } = await import("istanbul-lib-instrument");
   return createInstrumenter({
     esModules: true,
     compact: false,
@@ -25,6 +24,7 @@ function instrumenter(file: string) {
 }
 
 async function includedFiles(config: ResolvedLightningConfig): Promise<Set<string>> {
+  const { glob } = await import("tinyglobby");
   return new Set((await glob(config.coverage.include, {
     cwd: config.root, ignore: config.coverage.exclude, absolute: true,
   })).map((file) => path.resolve(file)));
@@ -41,13 +41,14 @@ export function createIstanbulCoveragePlugin(config: ResolvedLightningConfig): N
       if (!(await allowed).has(file)) return null;
       const original = await readFile(file, "utf8");
       if (code !== original) throw new Error(`Istanbul coverage requires original source at the instrumentation boundary: ${file}`);
-      const instance = instrumenter(file);
+      const instance = await instrumenter(file);
       return { code: instance.instrumentSync(code, file), map: instance.lastSourceMap() };
     },
   };
 }
 
 export async function createIstanbulCoverageReport(config: ResolvedLightningConfig, data: Array<Record<string, unknown>>) {
+  const { default: libCoverage } = await import("istanbul-lib-coverage");
   const allowed = await includedFiles(config);
   const map = libCoverage.createCoverageMap({});
   for (const entry of data) {
@@ -56,7 +57,7 @@ export async function createIstanbulCoverageReport(config: ResolvedLightningConf
   }
   for (const file of [...allowed].sort()) {
     if (map.files().includes(file)) continue;
-    const instance = instrumenter(file);
+    const instance = await instrumenter(file);
     instance.instrumentSync(await readFile(file, "utf8"), file);
     const coverage = instance.lastFileCoverage();
     if (coverage) map.addFileCoverage(coverage);

@@ -2,14 +2,11 @@ import { fork } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import type { ConfigOverrides } from "../config/resolve.ts";
 import type {
   FileResult,
   ResolvedLightningConfig,
   TestError,
 } from "../types.ts";
-import { runTestFile } from "../runtime/file-runner.ts";
-import { createTestServer } from "./test-server.ts";
 import type { WorkerRequest, WorkerResponse } from "./rpc.ts";
 
 function toError(value: unknown): TestError {
@@ -32,17 +29,13 @@ export function errorFileResult(file: string, error: unknown): FileResult {
 const workerUrl = new URL("./worker.mjs", import.meta.url);
 let requestId = 1;
 
-async function runThread(
-  file: string,
-  overrides: ConfigOverrides,
-  hasGlobalOnly: boolean,
-): Promise<FileResult> {
+async function runThread(request: WorkerRequest): Promise<FileResult> {
+  const { id, file } = request;
   const worker = new Worker(workerUrl, { stdout: true, stderr: true });
   worker.stdout?.pipe(process.stdout);
   worker.stderr?.pipe(process.stderr);
 
   try {
-    const id = requestId++;
     const response = await new Promise<WorkerResponse>((resolve, reject) => {
       const onMessage = (message: WorkerResponse) => {
         if (message.id !== id) return;
@@ -65,13 +58,6 @@ async function runThread(
       worker.on("message", onMessage);
       worker.on("error", onError);
       worker.on("exit", onExit);
-      const request: WorkerRequest = {
-        type: "run",
-        id,
-        file,
-        overrides,
-        hasGlobalOnly,
-      };
       worker.postMessage(request);
     });
     if (response.type === "error") return errorFileResult(file, response.error);
@@ -83,17 +69,13 @@ async function runThread(
   }
 }
 
-async function runFork(
-  file: string,
-  overrides: ConfigOverrides,
-  hasGlobalOnly: boolean,
-): Promise<FileResult> {
+async function runFork(request: WorkerRequest): Promise<FileResult> {
+  const { id, file } = request;
   const child = fork(fileURLToPath(workerUrl), [], {
     stdio: ["ignore", "inherit", "inherit", "ipc"],
     env: process.env,
   });
   try {
-    const id = requestId++;
     const response = await new Promise<WorkerResponse>((resolve, reject) => {
       const onMessage = (message: WorkerResponse) => {
         if (message.id !== id) return;
@@ -116,13 +98,6 @@ async function runFork(
       child.on("message", onMessage);
       child.on("error", onError);
       child.on("exit", onExit);
-      const request: WorkerRequest = {
-        type: "run",
-        id,
-        file,
-        overrides,
-        hasGlobalOnly,
-      };
       child.send(request);
     });
     if (response.type === "error") return errorFileResult(file, response.error);
@@ -147,6 +122,11 @@ async function runInline(
   hasGlobalOnly: boolean,
   onFileDone: (file: FileResult) => void | Promise<void>,
 ): Promise<FileResult[]> {
+  // Isolated pools load the runtime and Nasti in the worker, not the coordinator.
+  const [{ runTestFile }, { createTestServer }] = await Promise.all([
+    import("../runtime/file-runner.ts"),
+    import("./test-server.ts"),
+  ]);
   const results: FileResult[] = [];
   const sharedServer = config.isolate
     ? undefined
@@ -189,18 +169,16 @@ async function safeOnFileDone(
   }
 }
 
-export interface RunPoolOptions {
+export interface RunPoolOptions extends Pick<WorkerRequest, "overrides" | "workerConfig" | "hasGlobalOnly"> {
   config: ResolvedLightningConfig;
-  overrides: ConfigOverrides;
   files: string[];
-  hasGlobalOnly: boolean;
   onFileDone: (file: FileResult) => void | Promise<void>;
 }
 
 export async function runFilesInPool(
   options: RunPoolOptions,
 ): Promise<FileResult[]> {
-  const { config, overrides, files, hasGlobalOnly, onFileDone } = options;
+  const { config, overrides, workerConfig, files, hasGlobalOnly, onFileDone } = options;
   if (config.pool === "inline" || !config.isolate) {
     return runInline(config, files, hasGlobalOnly, onFileDone);
   }
@@ -215,9 +193,9 @@ export async function runFilesInPool(
       const index = next++;
       const file = files[index];
       if (file === undefined) return;
-      const result = await runOne(file, overrides, hasGlobalOnly).catch(
-        (error) => errorFileResult(file, error),
-      );
+      const result = await runOne({
+        type: "run", id: requestId++, file, overrides, workerConfig, hasGlobalOnly,
+      }).catch((error) => errorFileResult(file, error));
       results[index] = result;
       await safeOnFileDone(onFileDone, result);
     }

@@ -1,7 +1,7 @@
 import { inspect } from "../utils/inspect.ts";
 import { deepEqual, isAsymmetricMatcher, type AsymmetricMatcherInterface } from "../utils/equality.ts";
 export { deepEqual, type AsymmetricMatcherInterface } from "../utils/equality.ts";
-import { isMockFunction } from "../mock/index.ts";
+import { isMockFunction, lazyMethodGetters } from "../mock/index.ts";
 import { isWhenChain } from "../mock/when.ts";
 import { getExecutionScope, withExecutionScope, type ExecutionScope } from "../runtime/context.ts";
 import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
@@ -63,10 +63,9 @@ let fallbackAssertionState: AssertionState = {
   softErrors: [],
 };
 
-const assertionState = new Proxy({} as AssertionState, {
-  get: (_target, key) => Reflect.get(getExecutionScope()?.assertionState ?? fallbackAssertionState, key),
-  set: (_target, key, value) => Reflect.set(getExecutionScope()?.assertionState ?? fallbackAssertionState, key, value),
-});
+function currentAssertions(): AssertionState {
+  return getExecutionScope()?.assertionState ?? fallbackAssertionState;
+}
 
 /** Bind both assertion calls and matcher invocation for browser concurrency. */
 export function createScopedExpect(scope: ExecutionScope): ExpectStatic {
@@ -90,6 +89,7 @@ export function startTestAssertions(): void {
 }
 
 export function finishTestAssertions(): void {
+  const assertionState = currentAssertions();
   const errors = [...assertionState.softErrors];
   if (assertionState.asyncAssertions?.some(item => !item.awaited)) {
     errors.push(new LightningAssertionError("Async assertion was not awaited. Use await or return the assertion promise."));
@@ -120,7 +120,7 @@ export function finishTestAssertions(): void {
 }
 
 function recordAssertion(): void {
-  assertionState.count++;
+  currentAssertions().count++;
 }
 
 function trackAsyncAssertion<T>(promise: Promise<T>): Promise<T> {
@@ -143,6 +143,7 @@ function trackAsyncAssertion<T>(promise: Promise<T>): Promise<T> {
 }
 
 export function getState(): AssertionState {
+  const assertionState = currentAssertions();
   return {
     count: assertionState.count,
     requireAssertions: assertionState.requireAssertions,
@@ -154,7 +155,7 @@ export function getState(): AssertionState {
 }
 
 export function setState(next: Partial<AssertionState>): void {
-  Object.assign(assertionState, next);
+  Object.assign(currentAssertions(), next);
 }
 
 function stringify(value: unknown): string {
@@ -299,7 +300,7 @@ function failOrSoft(
   diff?: { actual: unknown; expected: unknown },
 ): void {
   const error = makeError(message, diff);
-  if (soft) assertionState.softErrors.push(error);
+  if (soft) currentAssertions().softErrors.push(error);
   else throw error;
 }
 
@@ -321,46 +322,7 @@ function check(
   }
 }
 
-const baseMatcherNames = [
-  "toBe",
-  "toEqual",
-  "toStrictEqual",
-  "toMatchObject",
-  "toBeTruthy",
-  "toBeFalsy",
-  "toBeDefined",
-  "toBeUndefined",
-  "toBeNull",
-  "toBeNaN",
-  "toBeGreaterThan",
-  "toBeGreaterThanOrEqual",
-  "toBeLessThan",
-  "toBeLessThanOrEqual",
-  "toBeCloseTo",
-  "toContain",
-  "toContainEqual",
-  "toHaveLength",
-  "toHaveProperty",
-  "toMatch",
-  "toThrow",
-  "toThrowError",
-  "toBeInstanceOf",
-  "toBeTypeOf",
-  "toHaveBeenCalled",
-  "toHaveBeenExhausted",
-  "toHaveBeenCalledTimes",
-  "toHaveBeenCalledWith",
-  "toHaveBeenLastCalledWith",
-  "toHaveBeenNthCalledWith",
-  "toHaveReturned",
-  "toHaveReturnedTimes",
-  "toHaveReturnedWith",
-  "toHaveLastReturnedWith",
-  "toMatchSnapshot",
-  "toMatchInlineSnapshot",
-] as const;
-
-type MatcherName = (typeof baseMatcherNames)[number];
+type MatcherName = keyof typeof builtinMatchers;
 
 export type Matchers = Record<
   MatcherName,
@@ -409,33 +371,16 @@ function matchesThrown(
   return false;
 }
 
-function buildSyncMatchers(
-  actual: unknown,
-  negated: boolean,
-  soft: boolean,
-): Matchers {
-  const matchers: Partial<Matchers> = {
-    get not() {
-      return buildMatchers(actual, !negated, soft);
-    },
-    get resolves() {
-      return buildPromiseMatchers(
-        Promise.resolve(actual),
-        "resolves",
-        negated,
-        soft,
-      );
-    },
-    get rejects() {
-      return buildPromiseMatchers(
-        Promise.resolve(actual),
-        "rejects",
-        negated,
-        soft,
-      );
-    },
+interface MatcherInput {
+  actual: unknown;
+  negated: boolean;
+  soft: boolean;
+}
 
+function defineBuiltinMatchers() {
+  return {
     toBe(expected: unknown) {
+      const { actual, negated, soft } = this;
       check(
         Object.is(actual, expected),
         negated,
@@ -448,6 +393,7 @@ function buildSyncMatchers(
     },
 
     toEqual(expected: unknown) {
+      const { actual, negated, soft } = this;
       check(
         deepEqual(actual, expected),
         negated,
@@ -460,6 +406,7 @@ function buildSyncMatchers(
     },
 
     toStrictEqual(expected: unknown) {
+      const { actual, negated, soft } = this;
       (
         buildSyncMatchers(actual, negated, soft).toEqual as (
           expected: unknown,
@@ -468,6 +415,7 @@ function buildSyncMatchers(
     },
 
     toMatchObject(expected: unknown) {
+      const { actual, negated, soft } = this;
       check(
         subsetEqual(actual, expected),
         negated,
@@ -481,6 +429,7 @@ function buildSyncMatchers(
     },
 
     toBeTruthy() {
+      const { actual, negated, soft } = this;
       check(
         Boolean(actual),
         negated,
@@ -491,6 +440,7 @@ function buildSyncMatchers(
     },
 
     toBeFalsy() {
+      const { actual, negated, soft } = this;
       check(
         !actual,
         negated,
@@ -501,6 +451,7 @@ function buildSyncMatchers(
     },
 
     toBeDefined() {
+      const { actual, negated, soft } = this;
       check(
         actual !== undefined,
         negated,
@@ -511,6 +462,7 @@ function buildSyncMatchers(
     },
 
     toBeUndefined() {
+      const { actual, negated, soft } = this;
       check(
         actual === undefined,
         negated,
@@ -521,6 +473,7 @@ function buildSyncMatchers(
     },
 
     toBeNull() {
+      const { actual, negated, soft } = this;
       check(
         actual === null,
         negated,
@@ -531,6 +484,7 @@ function buildSyncMatchers(
     },
 
     toBeNaN() {
+      const { actual, negated, soft } = this;
       check(
         Number.isNaN(actual),
         negated,
@@ -541,6 +495,7 @@ function buildSyncMatchers(
     },
 
     toBeGreaterThan(expected: number | bigint) {
+      const { actual, negated, soft } = this;
       check(
         (actual as number | bigint) > expected,
         negated,
@@ -553,6 +508,7 @@ function buildSyncMatchers(
     },
 
     toBeGreaterThanOrEqual(expected: number | bigint) {
+      const { actual, negated, soft } = this;
       check(
         (actual as number | bigint) >= expected,
         negated,
@@ -565,6 +521,7 @@ function buildSyncMatchers(
     },
 
     toBeLessThan(expected: number | bigint) {
+      const { actual, negated, soft } = this;
       check(
         (actual as number | bigint) < expected,
         negated,
@@ -577,6 +534,7 @@ function buildSyncMatchers(
     },
 
     toBeLessThanOrEqual(expected: number | bigint) {
+      const { actual, negated, soft } = this;
       check(
         (actual as number | bigint) <= expected,
         negated,
@@ -589,6 +547,7 @@ function buildSyncMatchers(
     },
 
     toBeCloseTo(expected: number, precision = 2) {
+      const { actual, negated, soft } = this;
       const tolerance = 10 ** -precision / 2;
       check(
         typeof actual === "number" && Math.abs(actual - expected) < tolerance,
@@ -601,6 +560,7 @@ function buildSyncMatchers(
     },
 
     toContain(expected: unknown) {
+      const { actual, negated, soft } = this;
       const pass =
         typeof actual === "string"
           ? actual.includes(String(expected))
@@ -620,6 +580,7 @@ function buildSyncMatchers(
     },
 
     toContainEqual(expected: unknown) {
+      const { actual, negated, soft } = this;
       const values = Array.isArray(actual)
         ? actual
         : actual instanceof Set
@@ -637,6 +598,7 @@ function buildSyncMatchers(
     },
 
     toHaveLength(expected: number) {
+      const { actual, negated, soft } = this;
       const length = (actual as { length?: unknown })?.length;
       check(
         length === expected,
@@ -652,6 +614,7 @@ function buildSyncMatchers(
       propertyPath: string | readonly (string | number)[],
       expected?: unknown,
     ) {
+      const { actual, negated, soft } = this;
       const result = getPathValue(actual, propertyPath);
       const pass =
         arguments.length >= 2
@@ -670,6 +633,7 @@ function buildSyncMatchers(
     },
 
     toMatch(expected: string | RegExp) {
+      const { actual, negated, soft } = this;
       const received = String(actual);
       const pass =
         typeof expected === "string"
@@ -686,6 +650,7 @@ function buildSyncMatchers(
     },
 
     toThrow(expected?: string | RegExp | ErrorConstructor | Error) {
+      const { actual, negated, soft } = this;
       const thrown = thrownError(actual);
       const pass = thrown.threw && matchesThrown(thrown.value, expected);
       check(
@@ -700,6 +665,7 @@ function buildSyncMatchers(
     },
 
     toThrowError(expected?: string | RegExp | ErrorConstructor | Error) {
+      const { actual, negated, soft } = this;
       (
         buildSyncMatchers(actual, negated, soft).toThrow as (
           expected?: string | RegExp | ErrorConstructor | Error,
@@ -708,6 +674,7 @@ function buildSyncMatchers(
     },
 
     toBeInstanceOf(expected: new (...args: any[]) => object) {
+      const { actual, negated, soft } = this;
       check(
         actual instanceof expected,
         negated,
@@ -720,6 +687,7 @@ function buildSyncMatchers(
     },
 
     toBeTypeOf(expected: string) {
+      const { actual, negated, soft } = this;
       check(
         typeof actual === expected,
         negated,
@@ -730,6 +698,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenExhausted() {
+      const { actual, negated, soft } = this;
       if (!isWhenChain(actual)) throw new TypeError("toHaveBeenExhausted expects a vi.when chain");
       check(actual.exhausted, negated, soft,
         () => "expected all vi.when actions to have been exhausted",
@@ -737,6 +706,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenCalled() {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       check(
         actual.mock.calls.length > 0,
@@ -748,6 +718,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenCalledTimes(expected: number) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       check(
         actual.mock.calls.length === expected,
@@ -761,6 +732,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenCalledWith(...expected: unknown[]) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       check(
         actual.mock.calls.some((call) => deepEqual(call, expected)),
@@ -773,6 +745,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenLastCalledWith(...expected: unknown[]) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       const last = actual.mock.calls.at(-1);
       check(
@@ -786,6 +759,7 @@ function buildSyncMatchers(
     },
 
     toHaveBeenNthCalledWith(nth: number, ...expected: unknown[]) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       const call = actual.mock.calls[nth - 1];
       check(
@@ -799,6 +773,7 @@ function buildSyncMatchers(
     },
 
     toHaveReturned() {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       check(
         actual.mock.results.some((result) => result.type === "return"),
@@ -810,6 +785,7 @@ function buildSyncMatchers(
     },
 
     toHaveReturnedTimes(expected: number) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       const actualReturns = actual.mock.results.filter(
         (result) => result.type === "return",
@@ -826,6 +802,7 @@ function buildSyncMatchers(
     },
 
     toHaveReturnedWith(expected: unknown) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       check(
         actual.mock.results.some(
@@ -840,6 +817,7 @@ function buildSyncMatchers(
     },
 
     toHaveLastReturnedWith(expected: unknown) {
+      const { actual, negated, soft } = this;
       ensureMock(actual);
       const last = [...actual.mock.results]
         .reverse()
@@ -855,6 +833,7 @@ function buildSyncMatchers(
     },
 
     toMatchSnapshot(hint?: string) {
+      const { actual, negated, soft } = this;
       recordAssertion();
       const result = matchSnapshot(actual, hint);
       if (negated ? result.pass : !result.pass) {
@@ -869,6 +848,7 @@ function buildSyncMatchers(
     },
 
     toMatchInlineSnapshot(inline?: string) {
+      const { actual, negated, soft } = this;
       if (inline === undefined) {
         (
           buildSyncMatchers(actual, negated, soft).toMatchSnapshot as (
@@ -888,10 +868,67 @@ function buildSyncMatchers(
         { actual: received, expected },
       );
     },
-  };
+  } satisfies ThisType<MatcherInput>;
+}
 
+const builtinMatchers = defineBuiltinMatchers();
+type MatcherMethod = (this: MatcherInput, ...args: any[]) => void | Promise<void>;
+
+// A typical expect() uses only one of the built-ins. Bind it on first access
+// so destructured methods still work, without creating every other closure.
+class MatcherChain {
+  readonly #input: MatcherInput;
+  readonly #bound: Record<string, Matchers[MatcherName]> = Object.create(null);
+
+  constructor(input: MatcherInput) {
+    this.#input = input;
+  }
+
+  get not() {
+    const { actual, negated, soft } = this.#input;
+    return buildSyncMatchers(actual, !negated, soft);
+  }
+
+  get resolves() {
+    const { actual, negated, soft } = this.#input;
+    return buildPromiseMatchers(Promise.resolve(actual), "resolves", negated, soft);
+  }
+
+  get rejects() {
+    const { actual, negated, soft } = this.#input;
+    return buildPromiseMatchers(Promise.resolve(actual), "rejects", negated, soft);
+  }
+
+  static install(name: string, matcher: MatcherMethod) {
+    function get(this: MatcherChain) {
+      return this.#bound[name] ??= matcher.bind(this.#input);
+    }
+    lazyMethodGetters.add(get);
+    Object.defineProperty(this.prototype, name, {
+      enumerable: true,
+      get,
+      set(this: MatcherChain, value: Matchers[MatcherName]) {
+        this.#bound[name] = value;
+      },
+    });
+  }
+}
+
+for (const [name, matcher] of Object.entries(builtinMatchers)) MatcherChain.install(name, matcher);
+let CurrentMatcherChain = MatcherChain;
+let matcherNames = Object.keys(builtinMatchers);
+
+function buildSyncMatchers(actual: unknown, negated: boolean, soft: boolean): Matchers {
+  return new CurrentMatcherChain({ actual, negated, soft }) as unknown as Matchers;
+}
+
+function extend(matchers: Record<string, CustomMatcher>): void {
+  for (const [name, matcher] of Object.entries(matchers)) customMatchers.set(name, matcher);
+  // Existing chains keep their original methods, even when overriding a built-in.
+  class ExtendedChain extends MatcherChain {}
   for (const [name, matcher] of customMatchers) {
-    (matchers as Record<string, unknown>)[name] = (...args: unknown[]) => {
+    ExtendedChain.install(name, function (...args: unknown[]) {
+      const { actual, negated, soft } = this;
       recordAssertion();
       const context: MatcherContext = {
         isNot: negated,
@@ -919,10 +956,10 @@ function buildSyncMatchers(
           scope ? withExecutionScope(scope, () => handle(result)) : handle(result)));
       }
       handle(result as MatcherResult);
-    };
+    });
   }
-
-  return matchers as Matchers;
+  CurrentMatcherChain = ExtendedChain;
+  matcherNames = [...new Set([...Object.keys(builtinMatchers), ...customMatchers.keys()])];
 }
 
 function buildPromiseMatchers(
@@ -969,7 +1006,7 @@ function buildAsyncMatchers(
       return buildPromiseMatchers(getActual(), "rejects", negated, soft);
     },
   };
-  for (const name of [...baseMatcherNames, ...customMatchers.keys()]) {
+  for (const name of matcherNames) {
     (asyncMatchers as Record<string, unknown>)[name] = (
       ...args: unknown[]
     ) => {
@@ -1033,7 +1070,7 @@ function buildPollMatchers(
       throw new Error("expect.poll does not support rejects");
     },
   };
-  for (const name of [...baseMatcherNames, ...customMatchers.keys()]) {
+  for (const name of matcherNames) {
     (pollMatchers as Record<string, unknown>)[name] = (
       ...args: unknown[]
     ) => {
@@ -1081,7 +1118,7 @@ function buildPollMatchers(
           }
           if (lastError instanceof LightningAssertionError && soft) {
             const error = lastError;
-            const record = () => { assertionState.softErrors.push(error); };
+            const record = () => { currentAssertions().softErrors.push(error); };
             if (scope) withExecutionScope(scope, record);
             else record();
             return;
@@ -1096,14 +1133,6 @@ function buildPollMatchers(
     };
   }
   return pollMatchers as Matchers;
-}
-
-function buildMatchers(
-  actual: unknown,
-  negated: boolean,
-  soft: boolean,
-): Matchers {
-  return buildSyncMatchers(actual, negated, soft);
 }
 
 export interface ExpectStatic {
@@ -1129,22 +1158,19 @@ export interface ExpectStatic {
 }
 
 export const expect = Object.assign(
-  (actual: unknown) => buildMatchers(actual, false, false),
+  (actual: unknown) => buildSyncMatchers(actual, false, false),
   {
-    soft: (actual: unknown) => buildMatchers(actual, false, true),
+    soft: (actual: unknown) => buildSyncMatchers(actual, false, true),
     poll: (
       factory: (context: { signal: AbortSignal }) => unknown | Promise<unknown>,
       options: { timeout?: number; interval?: number } = {},
     ) => buildPollMatchers(factory, options, false, false),
-    extend(matchers: Record<string, CustomMatcher>) {
-      for (const [name, matcher] of Object.entries(matchers))
-        customMatchers.set(name, matcher);
-    },
+    extend,
     assertions(count: number) {
-      assertionState.expected = count;
+      currentAssertions().expected = count;
     },
     hasAssertions() {
-      assertionState.requireAssertions = true;
+      currentAssertions().requireAssertions = true;
     },
     anything: () => new AnythingMatcher(),
     any: (expected: unknown) => new AnyMatcher(expected),

@@ -63,6 +63,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   let running = false;
   let errors: string[] = [];
   let previousGlobalOnly: boolean | undefined;
+  const focusByFile = new Map<string, { version: string; focused: boolean }>();
   const browserOnly = entries.every(({ config }) => config.browser.enabled);
 
   function coverageFailures() {
@@ -136,7 +137,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   function changed() {
     if (signal.aborted) return;
     if (timer) realClearTimeout(timer);
-    timer = realSetTimeout(() => { timer = undefined; drain(); }, 100);
+    timer = realSetTimeout(() => { timer = undefined; drain(); }, rootConfig.watchDebounce);
   }
 
   async function run() {
@@ -148,17 +149,22 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     requestAll = false;
     snapshotScopes = [];
     requests = new Set();
+    // Cache only static focus, never the filtered selection. A manual full
+    // rerun must also pick up changes that the filesystem watcher missed.
+    if (all) focusByFile.clear();
     const plans = await Promise.all(projects.map(async (project) => {
       const { runner, targets } = project;
       const { config, graph, dirty } = runner;
       const changed = [...dirty];
       dirty.clear();
+      for (const file of changed) focusByFile.delete(file);
       const allFiles = await discoverRuntime(config, []);
       const discovered = new Set(applyShard(filterFiles(allFiles, fileFilters), config.shard));
       const affected = new Set(changed.flatMap((file) => graph.getAffectedTestFiles(file, discovered)));
       for (const file of targets.keys()) {
         if (!discovered.has(file)) {
           targets.delete(file);
+          focusByFile.delete(normalizePath(file));
           graph.invalidate(file);
         }
       }
@@ -175,7 +181,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       return { project, runner, targets, visible, files, changed, snapshotFiles, projectFiles: allFiles.length };
     }));
     const focusCandidates = new Set(plans.flatMap(({ visible, files }) => [...visible, ...files]));
-    const hasGlobalOnly = await detectGlobalOnly([...focusCandidates]);
+    const hasGlobalOnly = await detectGlobalOnly([...focusCandidates], "test", focusByFile);
     if (signal.aborted) return;
     // When focus changes, even unaffected files can move between runnable and skipped.
     if (previousGlobalOnly !== undefined && previousGlobalOnly !== hasGlobalOnly) {
@@ -250,8 +256,9 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
   }
 
   function drain() {
-    if (!ready || signal.aborted || active
-      || (!requestAll && !snapshotScopes.length && !requests.size && !projects.some(({ runner }) => runner.dirty.size))) return;
+    if (!ready || signal.aborted || active) return;
+    const manual = requestAll || snapshotScopes.length || requests.size;
+    if (!manual && (timer || !projects.some(({ runner }) => runner.dirty.size))) return;
     active = run().catch((error) => {
       if (!signal.aborted) {
         errors.push(error instanceof Error ? error.message : String(error));
@@ -260,7 +267,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
       }
     }).finally(() => {
       active = undefined;
-      if (!timer) drain();
+      drain();
     });
   }
 

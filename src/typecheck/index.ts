@@ -3,11 +3,6 @@ import { createRequire } from "node:module";
 import ts from "typescript";
 import type { FileResult, ResolvedLightningConfig } from "../types.ts";
 
-export const TYPECHECK_INCLUDE = ["**/*.test-d.ts", "**/*.spec-d.ts"];
-export function isTypeTestFile(file: string): boolean {
-  return /\.(?:test|spec)-d\.[cm]?ts$/.test(file);
-}
-
 export interface TypecheckOptions {
   tsconfig?: string;
 }

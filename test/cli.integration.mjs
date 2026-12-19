@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -39,6 +39,65 @@ async function cli(dir, flags = [], command = "run") {
 const config = (options) => `export default ${JSON.stringify(options)};`;
 const simple = 'import {test,expect} from "vitest"; test("works",()=>expect(2).toBe(2));';
 const broken = 'import {test} from "vitest"; test("broken",()=>{throw new Error("broken")});';
+
+test("a plain threaded run loads the server only in workers and skips unused tools", async (t) => {
+  // Check the built CLI and its worker, not a timing threshold or a source import list.
+  const dir = await fixture(t, {
+    "preload.mjs": `
+      import { register } from "node:module";
+      import { isMainThread } from "node:worker_threads";
+      register("./guard.mjs", import.meta.url, { data: isMainThread });`,
+    "guard.mjs": `
+      let coordinator;
+      export function initialize(main) { coordinator = main; }
+      export function resolve(id, context, next) {
+        if (id === "typescript" || id.startsWith("istanbul-") || id === "v8-to-istanbul" ||
+            id === "tinybench" || (!coordinator && id === "tinyglobby") ||
+            (coordinator && (id === "@nasti-toolchain/nasti" || id === "import-meta-resolve" || id.startsWith("rolldown")))) {
+          throw new Error("Unexpected import in " + (coordinator ? "coordinator" : "worker") + ": " + id);
+        }
+        return next(id, context);
+      }`,
+    "sample.test.ts": simple,
+  });
+  const { stdout } = await exec(process.execPath, [
+    "--import", pathToFileURL(path.join(dir, "preload.mjs")).href,
+    path.join(root, "bin/lightning.mjs"), "run", "--root", dir, "--reporter=json",
+  ]);
+  assert.equal(JSON.parse(stdout).summary.passedTests, 1);
+});
+
+test("isolated workers evaluate the same TS config bundle, refreshed on the next run", async (t) => {
+  const spec = `
+    test("version " + globalThis.configVersion, () => {
+      expect(globalThis.alreadyRan).toBeUndefined();
+      globalThis.alreadyRan = true;
+    });`;
+  const dir = await fixture(t, {
+    "version.ts": "export const version: number = 1;",
+    "lightning.config.ts": `
+      import { writeFileSync } from "node:fs";
+      import { version } from "./version";
+      export default {
+        plugins: [{ name: "version", configResolved() { globalThis.configVersion = version; } }],
+        test: {
+          globals: true, maxWorkers: 1,
+          reporters: [{ onStart() {
+            // Change a bundled helper after discovery, before either worker starts.
+            writeFileSync(new URL("./version.ts", import.meta.url), "export const version: number = " + (version + 1));
+          } }],
+        },
+      };`,
+    "a.test.ts": spec,
+    "b.test.ts": spec,
+  });
+  const { lightning } = await import("@lightning-js/lightning");
+  for (const [pool, version] of [["threads", 1], ["forks", 2]]) {
+    const { files, summary } = await lightning({ root: dir, pool });
+    assert.equal(summary.passedTests, 2, JSON.stringify(files));
+    assert.deepEqual(files.map((file) => file.results[0].fullName), [`version ${version}`, `version ${version}`]);
+  }
+});
 
 // Test the real Nasti HTTP contract without requiring browser binaries:
 // fetch the requested spec and report its load status using the page protocol.
@@ -360,10 +419,14 @@ test("live Test UI requires watch mode", async (t) => {
   assert.match(result.stderr, /Test UI requires watch mode/);
 });
 
-function startWatch(t, dir) {
-  const child = spawn(process.execPath, [path.join(root, "bin/lightning.mjs"), "watch", "--root", dir, "--no-open"], {
+function startWatch(t, dir, flags = []) {
+  const child = spawn(process.execPath, [path.join(root, "bin/lightning.mjs"), "watch", "--root", dir, "--no-open", ...flags], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  return observeWatch(t, child);
+}
+
+function observeWatch(t, child) {
   const exited = once(child, "exit");
   let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
@@ -381,6 +444,85 @@ function startWatch(t, dir) {
     },
   };
 }
+
+for (const phase of ["startup", "growth"]) {
+  test(`macOS watch still reruns dependency edits with 128 file descriptors during ${phase}`, {
+    skip: process.platform !== "darwin", timeout: 30000,
+  }, async (t) => {
+    const dir = await fixture(t, {
+      "project/initial.test.ts": 'test("initial", () => expect(true).toBe(true));',
+      "batch/value.ts": "export const value = 1;",
+      "batch/change.test.ts": `import { value } from "./value";
+        test("version " + value, () => expect(value).toBeGreaterThan(0));`,
+    });
+    const batch = path.join(dir, "batch");
+    const project = path.join(dir, "project");
+    const src = path.join(project, "src");
+    for (let i = 0; i < 548; i++) await writeFile(path.join(batch, `${i}.txt`), "");
+    if (phase === "startup") await rename(batch, src);
+
+    // Constrain only the CLI child. Exercise automatic detection, not forced polling.
+    const env = { ...process.env };
+    delete env.CHOKIDAR_USEPOLLING;
+    delete env.CHOKIDAR_INTERVAL;
+    const run = observeWatch(t, spawn("/bin/sh", [
+      "-c", 'ulimit -n 128 && exec "$@"', "sh",
+      process.execPath, path.join(root, "bin/lightning.mjs"), "watch", "--root", project, "--globals",
+    ], { env, stdio: ["ignore", "pipe", "pipe"] }));
+    await run.waitFor(output => output.includes("Watch ready"));
+    if (phase === "growth") await rename(batch, src);
+    await run.waitFor(output => output.includes("version 1"));
+    for (const version of [2, 3]) {
+      await writeFile(path.join(src, "value.ts"), `export const value = ${version};`);
+      await run.waitFor(output => output.includes(`version ${version}`));
+    }
+    run.child.kill("SIGTERM");
+    assert.deepEqual(await run.exited, [0, null], run.output());
+    assert.doesNotMatch(run.output(), /EMFILE/);
+  });
+}
+
+test("watch validates the debounce interval before starting a timer", async (t) => {
+  const dir = await fixture(t, { "a.test.ts": simple });
+  for (const value of ["-1", "1.5", "2147483648"]) {
+    const result = await cli(dir, [`--watch-debounce=${value}`], "watch");
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /watch-?debounce/i);
+  }
+});
+
+test("watch reuses focus for unchanged files and drops it when a focused file disappears", {
+  timeout: 15000, skip: process.platform === "win32",
+}, async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const read = fs.readFile;
+      export default { test: { watchDebounce: 60000, reporters: [{
+        onFinished(files) {
+          console.log("STATES " + files.map(file => file.results[0]?.state).join(","));
+          fs.readFile = (file, ...args) => {
+            if (String(file).endsWith("a.test.ts")) console.log("READ_A");
+            return read(file, ...args);
+          };
+          syncBuiltinESMExports();
+        }
+      }] } };`,
+    "a.test.ts": simple,
+    "b.test.ts": simple.replace("test(", "test.only("),
+    "c.test.ts": simple,
+  });
+  const run = startWatch(t, dir, ["--watch-debounce", "20"]);
+  await run.waitFor((output) => output.includes("STATES skip,pass,skip"));
+  await writeFile(path.join(dir, "c.test.ts"), broken);
+  await run.waitFor((output) => output.includes("STATES skip\n"));
+  assert.doesNotMatch(run.output(), /READ_A/);
+  await rm(path.join(dir, "b.test.ts"));
+  await run.waitFor((output) => output.includes("STATES pass,fail"));
+  run.child.kill("SIGTERM");
+  assert.deepEqual(await run.exited, [1, null]);
+});
 
 test("watch reruns unaffected files when global focus changes", {
   timeout: 15000, skip: process.platform === "win32",
@@ -611,6 +753,74 @@ test("Vitest config path/glob projects inherit defaults and retain worker indexe
   assert.match(missing.stderr, /Unknown project/);
 });
 
+test("isolated workers evaluate only their own nested project branch", async (t) => {
+  const unrelated = `
+    import { isMainThread } from "node:worker_threads";
+    if (!isMainThread || process.send) throw new Error("unrelated config in worker");
+    export default { test: { name: "unrelated" } };`;
+  const dir = await fixture(t, {
+    "lightning.config.ts": `export default {
+      plugins: [{ name: "root", configResolved() { globalThis.fromRoot = true; } }],
+      test: { globals: true, projects: ["packages/*"] }
+    };`,
+    "packages/a/lightning.config.ts": unrelated,
+    "packages/b/lightning.config.ts": `export default { test: {
+      name: "app", projects: [{ test: { name: "other" } }, { test: { projects: ["suites/*"] } }]
+    } };`,
+    "packages/b/suites/a/lightning.config.mjs": unrelated,
+    "packages/b/suites/b/lightning.config.ts": `export default {
+      plugins: [{ name: "leaf", configResolved() { globalThis.fromLeaf = true; } }],
+      test: { name: "selected" }
+    };`,
+    "packages/b/suites/b/sample.test.ts": `test("inherits", () => {
+      expect(globalThis.fromRoot).toBe(true);
+      expect(globalThis.fromLeaf).toBe(true);
+    });`,
+  });
+  for (const pool of ["threads", "forks"]) {
+    const result = await cli(dir, ["--pool", pool, "--project", "app (selected)", "--reporter=json"]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.summary.passedTests, 1);
+    assert.equal(report.files[0].projectName, "app (selected)");
+  }
+});
+
+test("a new glob match after discovery cannot shift an unnamed worker project", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `
+      import { mkdirSync, writeFileSync } from "node:fs";
+      export default { test: {
+        globals: true, projects: ["packages/*"],
+        reporters: [{ onStart() {
+          const added = new URL("./packages/a/", import.meta.url);
+          mkdirSync(added);
+          writeFileSync(new URL("lightning.config.mjs", added), "export default {test:{globals:false}}");
+        } }],
+      } };`,
+    "packages/b/sample.test.ts": `test("unchanged", () => expect(1).toBe(1));`,
+  });
+  const { lightning } = await import("@lightning-js/lightning");
+  const { files, summary } = await lightning({ root: dir });
+  assert.equal(summary.passedTests, 1, JSON.stringify(files));
+  assert.equal(files[0].projectName, "project-1");
+});
+
+test("workers reject a different inline project at a discovered index", async (t) => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": `
+      import { isMainThread } from "node:worker_threads";
+      const projects = [{ name: "unit" }, { name: "integration" }];
+      export default { test: { projects: isMainThread ? projects : projects.reverse() } };`,
+    "sample.test.ts": simple,
+  });
+  const result = await cli(dir, ["--project", "unit", "--reporter=json"]);
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.summary.failedFiles, 1);
+  assert.match(report.files[0].error.message, /Project 'unit' changed after discovery/);
+});
+
 test("project globs ignore ordinary files and still accept directories and named configs", { timeout: 60000 }, async (t) => {
   const dir = await fixture(t, {
     "lightning.config.mjs": config({ test: { projects: ["packages/*"] } }),
@@ -674,6 +884,10 @@ test("focus scanning ignores comments and honors aliased options-form only", { t
   const report = JSON.parse(result.stdout);
   assert.equal(report.summary.passedTests, 1);
   assert.equal(report.summary.skippedTests, 1);
+  await writeFile(path.join(dir, "a.test.ts"), 'import {test} from "vitest"; test("escaped",{"\\u006fnly":true},()=>{});');
+  const escaped = await cli(dir, ["--reporter", "json"]);
+  assert.equal(escaped.code, 0, escaped.stderr);
+  assert.equal(JSON.parse(escaped.stdout).summary.skippedTests, 1);
   await writeFile(path.join(dir, "a.test.ts"), 'import {test,expect} from "vitest"; // test.only("unused",()=>{});\ntest("regular",()=>expect(1).toBe(1));');
   const ordinary = await cli(dir, ["--reporter", "json"]);
   assert.equal(JSON.parse(ordinary.stdout).summary.passedTests, 2);

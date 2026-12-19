@@ -72,6 +72,28 @@ Select a project with `lightning run --project unit` (or `-p unit`); parent
 names select nested children. Watch and Test UI can follow multiple projects
 at once. Root reporters run once per run and aggregate project results.
 
+The coordinator loads all project configs for discovery and name validation.
+An isolated worker evaluates only the root config and the configs along its
+selected project path. Keep project names and inline project order consistent
+across processes. Put shared setup in a common parent, not a sibling's module
+side effects.
+
+## Watch latency
+
+Set `test.watchDebounce` in the root config to change how long Lightning waits
+after the last filesystem event before rerunning affected files. All projects
+share this interval. The default is 100 ms; `0` schedules a timer without an
+extra batching delay. Use a shorter window for single-file edits and a longer
+one if a formatter or generator writes several files in a burst.
+
+```sh
+lightning watch --watch-debounce 20
+```
+
+The flag overrides the config for this session. Values must be integer
+milliseconds from 0 through 2,147,483,647. Manual reruns do not wait for this
+timer.
+
 ## Browser mode
 
 Install Playwright and a browser binary, then opt in with CLI or config:

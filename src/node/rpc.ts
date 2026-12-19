@@ -1,4 +1,4 @@
-import type { ConfigOverrides } from "../config/resolve.ts";
+import type { ConfigOverrides, WorkerConfig } from "../config/resolve.ts";
 import type { FileResult } from "../types.ts";
 
 export interface WorkerRunRequest {
@@ -6,6 +6,7 @@ export interface WorkerRunRequest {
   id: number;
   file: string;
   overrides: ConfigOverrides;
+  workerConfig: WorkerConfig;
   hasGlobalOnly: boolean;
 }
 

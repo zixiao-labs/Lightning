@@ -1,7 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolve } from "import-meta-resolve";
 import { importConfig } from "../config/load.ts";
 import type { BuiltinReporter, FileResult, Reporter, ReporterConfig, ResolvedLightningConfig, RunSummary, TestResult } from "../types.ts";
 import { createDefaultReporter, printSummary } from "./default.ts";
@@ -56,7 +55,7 @@ async function resolveReporter(config: ResolvedLightningConfig, reporter: Report
 async function loadCustomReporter(config: ResolvedLightningConfig, id: string): Promise<Reporter> {
   const specifier = id.startsWith(".") || id.startsWith("/")
     ? pathToFileURL(path.resolve(config.root, id)).href
-    : resolve(id, pathToFileURL(path.join(config.root, "package.json")).href);
+    : (await import("import-meta-resolve")).resolve(id, pathToFileURL(path.join(config.root, "package.json")).href);
   const mod = /\.[cm]?ts$/.test(id) ? await importConfig(path.resolve(config.root, id)) : await import(specifier);
   const candidate = mod.default ?? mod.reporter ?? mod;
   const reporter = typeof candidate === "function"

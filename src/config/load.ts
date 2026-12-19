@@ -2,15 +2,40 @@ import { randomUUID } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { rolldown } from "rolldown";
-import { transform } from "rolldown/experimental";
+
+/** Per-run ESM source by absolute config path. Plain data for both thread and fork IPC. */
+export type ConfigBundles = Record<string, string>;
 
 /** Load TS configs as native ESM so package exports use the `import` condition. */
-export async function importConfig(file: string): Promise<Record<string, unknown>> {
+export async function importConfig(file: string, bundles?: ConfigBundles): Promise<Record<string, unknown>> {
   if (/\.(mjs|js)$/.test(file) && !/(?:^|[/\\])vitest\.config\./.test(file)) {
     return import(pathToFileURL(file).href);
   }
 
+  // Share only compiled source. Each worker evaluates its own module, including
+  // plugin closures and any worker-dependent configuration.
+  let code = bundles?.[file];
+  if (code === undefined) {
+    code = await bundleConfig(file);
+    if (bundles) bundles[file] = code;
+  }
+
+  // Keep the generated module beside the config for project-local package
+  // resolution. Unique filenames also avoid Node's module cache on reload.
+  const temporaryFile = `${file}.lightning-${randomUUID()}.mjs`;
+  try {
+    await writeFile(temporaryFile, code, { flag: "wx" });
+    return await import(pathToFileURL(temporaryFile).href);
+  } finally {
+    await rm(temporaryFile, { force: true });
+  }
+}
+
+async function bundleConfig(file: string): Promise<string> {
+  const [{ rolldown }, { transform }] = await Promise.all([
+    import("rolldown"),
+    import("rolldown/utils"),
+  ]);
   const bundle = await rolldown({
     input: file,
     platform: "node",
@@ -47,9 +72,6 @@ export async function importConfig(file: string): Promise<Record<string, unknown
     }],
   });
 
-  // Keep the generated module beside the config for project-local package
-  // resolution. Unique filenames also avoid Node's module cache on reload.
-  const temporaryFile = `${file}.lightning-${randomUUID()}.mjs`;
   try {
     const { output } = await bundle.generate({
       format: "esm",
@@ -60,13 +82,8 @@ export async function importConfig(file: string): Promise<Record<string, unknown
     if (!chunk || chunk.type !== "chunk") {
       throw new Error(`Failed to compile config: ${file}`);
     }
-    await writeFile(temporaryFile, chunk.code, { flag: "wx" });
-    return await import(pathToFileURL(temporaryFile).href);
+    return chunk.code;
   } finally {
-    try {
-      await rm(temporaryFile, { force: true });
-    } finally {
-      await bundle.close();
-    }
+    await bundle.close();
   }
 }

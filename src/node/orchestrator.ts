@@ -4,22 +4,20 @@
  */
 import path from "node:path";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import type { FileResult, ResolvedLightningConfig, RunSummary } from "../types.ts";
+import type { FileResult, RunSummary } from "../types.ts";
 import {
   resolveWorkspace,
   type ConfigOverrides,
 } from "../config/resolve.ts";
 import { reportRunCoverage } from "./run-coverage.ts";
-import { discover, discoverRuntime, filterFiles } from "./discover.ts";
+import { discover, discoverRuntime, filterFiles, TYPECHECK_INCLUDE } from "./discover.ts";
 import { loadFailureHistory } from "./last-failed.ts";
-import { createReporterManager, type ReporterManager } from "../reporters/index.ts";
+import { createReporterManager } from "../reporters/index.ts";
 import { createRunSummary, fileFailed } from "../reporters/summary.ts";
-import { runFilesInBrowser } from "../browser/pool.ts";
-import { runFilesInPool } from "./pool.ts";
+import { runFilesInPool, type RunPoolOptions } from "./pool.ts";
 import { applyShard } from "./sharding.ts";
 import { detectGlobalOnly } from "./only.ts";
-import { runTypechecks, TYPECHECK_INCLUDE } from "../typecheck/index.ts";
-import { runBenchmarks, BENCH_INCLUDE, formatBenchmarkReport, type BenchmarkBaseline } from "../bench/runner.ts";
+import type { BenchmarkBaseline } from "../bench/runner.ts";
 
 export interface RunResult {
   summary: RunSummary;
@@ -27,21 +25,20 @@ export interface RunResult {
 }
 
 async function runSingleConfig(
-  config: ResolvedLightningConfig,
-  overrides: ConfigOverrides,
-  files: string[],
-  typeFiles: string[],
-  projectFiles: number,
-  hasGlobalOnly: boolean,
-  reporter: ReporterManager,
+  plan: RunPoolOptions & { typeFiles: string[]; projectFiles: number },
 ): Promise<FileResult[]> {
+  const { config, overrides, files, typeFiles, projectFiles, onFileDone } = plan;
   if (overrides.lastFailed && !files.length && !typeFiles.length) return [];
-  const onFileDone = (file: FileResult) => reporter.onFileDone(file);
-  const fileResults = config.browser.enabled
-    ? await runFilesInBrowser({ config, files, hasGlobalOnly, onFileDone })
-    : await runFilesInPool({ config, overrides, files, hasGlobalOnly, onFileDone });
-  const typeResults = await runTypechecks(typeFiles, config, config.typecheck);
-  for (const file of typeResults) await onFileDone(file);
+  const runFiles = config.browser.enabled
+    ? (await import("../browser/pool.ts")).runFilesInBrowser
+    : runFilesInPool;
+  const fileResults = await runFiles(plan);
+  let typeResults: FileResult[] = [];
+  if (typeFiles.length) {
+    const { runTypechecks } = await import("../typecheck/index.ts");
+    typeResults = await runTypechecks(typeFiles, config, config.typecheck);
+    for (const file of typeResults) await onFileDone(file);
+  }
   const { failure } = await reportRunCoverage(config, fileResults, projectFiles);
   fileResults.push(...typeResults);
   if (failure) {
@@ -87,8 +84,9 @@ export async function runTests(
   await reporter.onStart(plans.reduce((count, plan) => count + plan.files.length * (plan.config.browser.enabled ? plan.config.browser.instances.length : 1) + plan.typeFiles.length, 0), rootConfig.root);
   const start = performance.now();
   const files: FileResult[] = [];
+  const onFileDone = (file: FileResult) => reporter.onFileDone(file);
   for (const plan of plans) {
-    const results = await runSingleConfig(plan.config, plan.overrides, plan.files, plan.typeFiles, plan.projectFiles, hasGlobalOnly, reporter);
+    const results = await runSingleConfig({ ...plan, hasGlobalOnly, onFileDone });
     history?.record(plan.config, results, new Set([...plan.files, ...plan.typeFiles]));
     files.push(...results);
   }
@@ -102,6 +100,7 @@ export async function runBenchmarkTests(
   overrides: ConfigOverrides = {},
   fileFilters: string[] = [],
 ): Promise<RunResult> {
+  const { runBenchmarks, BENCH_INCLUDE, formatBenchmarkReport } = await import("../bench/runner.ts");
   const { entries, rootConfig } = await resolveWorkspace(overrides);
   const reporter = await createReporterManager(rootConfig);
   const plans = await Promise.all(entries.map(async ({ config }) => ({

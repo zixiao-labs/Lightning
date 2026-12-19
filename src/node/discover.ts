@@ -1,7 +1,12 @@
 import { glob } from "tinyglobby";
-import { isTypeTestFile } from "../typecheck/index.ts";
 import type { ResolvedLightningConfig } from "../types.ts";
 import { normalizePath } from "./path-utils.ts";
+
+export const TYPECHECK_INCLUDE = ["**/*.test-d.ts", "**/*.spec-d.ts"];
+
+function isTypeTestFile(file: string): boolean {
+  return /\.(?:test|spec)-d\.[cm]?ts$/.test(file);
+}
 
 export function filterFiles(files: string[], filters: string[]): string[] {
   if (filters.length === 0) return files;

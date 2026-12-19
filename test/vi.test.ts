@@ -31,6 +31,17 @@ describe("vi runtime", () => {
     expect(target.greet("amiya")).toBe("hello amiya");
   });
 
+  test("vi.spyOn shadows a lazy matcher on just one chain", () => {
+    const chain = expect(1);
+    const spy = vi.spyOn(chain, "toBe");
+    chain.toBe(1);
+    expect(2).toBe(2);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    expect(Object.hasOwn(chain, "toBe")).toBe(false);
+    chain.toBe(1);
+  });
+
   test("stubGlobal and stubEnv are reversible", () => {
     vi.stubGlobal("__LIGHTNING_TEST_GLOBAL__", 123);
     expect((globalThis as any).__LIGHTNING_TEST_GLOBAL__).toBe(123);
