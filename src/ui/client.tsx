@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Button, Select, type SelectProps } from "@zixiao-labs/ui-kits-react";
+import {
+  ArrowRotateRight, Camera, ChartColumn, CircleCheckFill, CircleDashed, CircleMinusFill,
+  CircleXmarkFill, Clock, FileCode, ListUl, Palette, Stopwatch, TriangleRightFill,
+} from "@gravity-ui/icons";
+import { Badge, Button, Disclosure, ProgressBar, SearchField, Select, type SelectProps } from "@zixiao-labs/ui-kits-react";
 import { createTheme, themePresets, zixiaoDarkColors } from "@zixiao-labs/ui-kits-react/theme";
 import type { FileView, WatchView } from "./protocol.ts";
 
@@ -13,21 +17,22 @@ const palettes = {
 const presets = ["native", ...Object.keys(palettes) as (keyof typeof palettes)[]] as const;
 const statuses = ["all", "fail", "pass", "skip", "todo", "queued"] as const;
 const labels = { all: "All states", fail: "Failed", pass: "Passed", skip: "Skipped", todo: "Todo", queued: "Pending" };
-const symbol = { fail: "×", pass: "✓", skip: "–", todo: "○", queued: "·" };
+const statusIcons = { fail: CircleXmarkFill, pass: CircleCheckFill, skip: CircleMinusFill, todo: CircleDashed, queued: Clock };
 const authorization = `Bearer ${location.hash.slice(1)}`;
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 
 function ChoiceSelect<T extends string>({
-  choices, value, onChange, labelFor = String, ...labels
+  choices, value, onChange, labelFor = String, iconFor, ...labels
 }: Pick<SelectProps, "label" | "aria-label"> & {
   choices: readonly T[];
   value: NoInfer<T>;
   onChange(value: NoInfer<T>): void;
   labelFor?(value: NoInfer<T>): string;
+  iconFor?(value: NoInfer<T>): ReactNode;
 }) {
   return <Select
     {...labels}
-    items={choices.map((id) => ({ id, label: labelFor(id) }))}
+    items={choices.map((id) => ({ id, label: labelFor(id), icon: iconFor?.(id) }))}
     value={value}
     onChange={(id) => {
       const choice = choices.find((item) => item === id);
@@ -87,12 +92,48 @@ function useWatchView() {
 function fileKey(file: FileView) { return `${file.target}/${file.instance ?? ""}`; }
 function milliseconds(value: number) { return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${Math.round(value)} ms`; }
 
-function Status({ state }: { state: FileView["state"] }) {
-  return <span className={`status status-${state}`} title={labels[state]} aria-label={labels[state]}>{symbol[state]}</span>;
+function Status({ state, decorative = false }: { state: FileView["state"]; decorative?: boolean }) {
+  const Icon = statusIcons[state];
+  return <Icon className={`status status-${state}`} role="img" aria-label={labels[state]} aria-hidden={decorative} />;
+}
+
+function TestSummary({ summary }: { summary: WatchView["summary"] }) {
+  const counts = [
+    ["pass", summary.passedTests],
+    ["fail", summary.failedTests],
+    ["skip", summary.skippedTests],
+    ["todo", summary.todoTests],
+  ] as const;
+  const total = counts.reduce((sum, [, count]) => sum + count, 0);
+  return (
+    <div className="results">
+      <h2>{total} {total === 1 ? "test" : "tests"}</h2>
+      <div className="result-track" aria-hidden="true">
+        {counts.map(([state, count]) => count > 0 &&
+          <span key={state} className={`status-${state}`} style={{ flex: count }} />)}
+      </div>
+      <ul className="result-counts">
+        {counts.map(([state, count]) => (
+          <li key={state}><Status state={state} decorative /><strong>{count}</strong> {labels[state]}</li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function Failure({ error }: { error: { message: string; stack?: string } }) {
-  return <pre className="failure">{error.stack?.includes(error.message) ? error.stack : [error.message, error.stack].filter(Boolean).join("\n")}</pre>;
+  // Keep the error type and multiline assertion visible, without repeating them in the trace.
+  const stack = error.stack ?? "";
+  const message = error.message || stack.split("\n", 1)[0]!;
+  const start = stack.indexOf(message);
+  const end = start < 0 ? 0 : start + message.length;
+  const trace = stack.slice(end).replace(/^\r?\n/, "").trimEnd();
+  return (
+    <div className="failure">
+      <pre>{stack.slice(0, end) || message}</pre>
+      {trace && <Disclosure title="Stack trace"><pre>{trace}</pre></Disclosure>}
+    </div>
+  );
 }
 
 function FileDetails({ file, rerun, disabled }: { file: FileView; rerun(): void; disabled: boolean }) {
@@ -101,25 +142,20 @@ function FileDetails({ file, rerun, disabled }: { file: FileView; rerun(): void;
     <section className="detail" aria-labelledby="file-heading">
       <div className="detail-header">
         <div>
-          <div className="eyebrow">TEST FILE {tags.length ? ` / ${tags.join(" / ")}` : ""}</div>
+          {tags.length > 0 && <div className="file-context">{tags.join(" / ")}</div>}
           <h2 id="file-heading">{file.path}</h2>
-          <span className="file-summary"><Status state={file.state} />{labels[file.state]} <span>·</span> {milliseconds(file.durationMs)}</span>
+          <div className="file-summary">
+            <span className={`outcome status-${file.state}`}><Status state={file.state} decorative />{labels[file.state]}</span>
+            {file.state !== "queued" && <span className="time">{milliseconds(file.durationMs)}</span>}
+          </div>
         </div>
-        <Button variant="outline" size="sm" onClick={rerun} disabled={disabled}>Rerun file</Button>
+        <Button variant="outline" size="sm" onClick={rerun} disabled={disabled}><ArrowRotateRight aria-hidden />Rerun file</Button>
       </div>
-      {file.trace && <details className="trace">
-        <summary>Playwright trace</summary><p>Open the recorded file with <code>playwright show-trace</code>.</p><pre>{file.trace}</pre>
-      </details>}
-      {file.durationBreakdown && file.durationMs > 0 && <details className="attempts">
-        <summary>Timing breakdown</summary>
-        <dl className="timings">
-          {Object.entries(file.durationBreakdown).map(([phase, value]) => (
-            <div key={phase}><dt>{phase.slice(0, -2)}</dt><dd>{milliseconds(value)}</dd></div>
-          ))}
-        </dl>
-      </details>}
+      {file.trace && <Disclosure title="Playwright trace">
+        <p>Open the recorded file with <code>playwright show-trace</code>.</p><pre>{file.trace}</pre>
+      </Disclosure>}
       {file.errors.map((error, i) => <Failure key={i} error={error} />)}
-      <div className="test-heading"><h3>Test cases</h3><span>{file.tests.length}</span></div>
+      <div className="test-heading"><h3>Test cases</h3><Badge>{file.tests.length}</Badge></div>
       {file.tests.length === 0 && <p className="empty-tests">No test case results for this file.</p>}
       <ul className="tests">
         {file.tests.map((test, i) => {
@@ -136,16 +172,22 @@ function FileDetails({ file, rerun, disabled }: { file: FileView; rerun(): void;
               <span className="time">{milliseconds(test.durationMs)}</span>
             </div>
             {test.error && <Failure error={test.error} />}
-            {attempts.length > 1 && <details className="attempts">
-              <summary>Attempt history</summary>
+            {attempts.length > 1 && <Disclosure title="Attempt history">
               {attempts.map((attempt) => <div className="attempt" key={attempt.retryIndex}>
                 <span className="file-summary"><Status state={attempt.state} />Attempt {attempt.retryIndex + 1} <span>·</span> {milliseconds(attempt.durationMs)}</span>
                 {attempt.error && <Failure error={attempt.error} />}
               </div>)}
-            </details>}
+            </Disclosure>}
           </li>;
         })}
       </ul>
+      {file.durationBreakdown && file.durationMs > 0 && <Disclosure title={<><ChartColumn aria-hidden />Timing breakdown</>}>
+        <dl className="timings">
+          {Object.entries(file.durationBreakdown).map(([phase, value]) => (
+            <div key={phase}><dt>{phase.slice(0, -2)}</dt><dd>{milliseconds(value)}</dd></div>
+          ))}
+        </dl>
+      </Disclosure>}
     </section>
   );
 }
@@ -200,63 +242,77 @@ function App() {
 
   return <>
     <header className="masthead">
-      <div className="brand">
-        <img src="/assets/lightning.svg" alt="" width="36" height="36" />
-        <div><strong>Lightning</strong><span>TEST UI</span></div>
-      </div>
-      <div className="appearance">
-        <ChoiceSelect label="Style" choices={styles} value={style} onChange={setStyle} />
-        <ChoiceSelect label="Palette" choices={presets} value={preset} onChange={setPreset}
-          labelFor={(id) => id === "native" ? "Style default" : palettes[id].name} />
-        <ChoiceSelect label="Mode" choices={modes} value={mode} onChange={setMode} />
+      <div className="toolbar">
+        <div className="brand">
+          <img src="/assets/lightning.svg" alt="" width="34" height="34" />
+          <strong>Lightning</strong><span>Test UI</span>
+        </div>
+        <div className="appearance">
+          <ChoiceSelect label="Style" choices={styles} value={style} onChange={setStyle} />
+          <ChoiceSelect label="Palette" choices={presets} value={preset} onChange={setPreset}
+            labelFor={(id) => id === "native" ? "Style default" : palettes[id].name}
+            iconFor={(id) => {
+              if (id === "native") return <Palette aria-hidden />;
+              const palette = palettes[id];
+              const colors = dark && "darkColors" in palette ? palette.darkColors : palette;
+              return <span className="swatch" style={{ background: `linear-gradient(110deg, ${colors.primary} 55%, ${colors.secondary} 55%)` }} />;
+            }} />
+          <ChoiceSelect label="Mode" choices={modes} value={mode} onChange={setMode} />
+        </div>
       </div>
     </header>
     <main>
       <section className="overview" aria-label="Watch overview">
         <div className="overview-top">
           <div>
-            <div className="eyebrow"><span className="live-dot" data-connected={!connection}></span> WATCH SESSION</div>
-            <h1>{view?.title ?? "Test results"}</h1>
-            <div className="overview-status" role="status">{connection || (view?.running
-              ? `Running · ${view.completed} / ${view.scheduled} files finished`
-              : `Watching for changes${summary ? ` · last run ${milliseconds(summary.durationMs)}` : ""}`)}</div>
+            <div className="session">
+              <h1>{view?.title ?? "Test results"}</h1>
+              <div className="overview-status" role="status">
+                <span className="live-dot" data-connected={!connection} />
+                {connection || (view?.running ? "Running" : "Watching for changes")}
+              </div>
+            </div>
+            {view && <div className="run-meta">
+              <span><FileCode aria-hidden />{view.files.length} {view.files.length === 1 ? "file" : "files"} · {view.summary.failedFiles} failed</span>
+              <span><Stopwatch aria-hidden />Last run {milliseconds(view.summary.durationMs)}</span>
+            </div>}
           </div>
           <div className="actions">
-            <Button onClick={() => void rerun("all")} disabled={disabled}>Rerun all</Button>
-            <Button variant="tonal" onClick={() => void rerun("failed")} disabled={disabled || !summary?.failedFiles}>Rerun failed</Button>
-            <Button variant="outline" onClick={() => void rerun("snapshots")} disabled={disabled}>Update snapshots</Button>
+            <Button onClick={() => void rerun("all")} disabled={disabled}><TriangleRightFill aria-hidden />Rerun all</Button>
+            <Button variant="tonal" onClick={() => void rerun("failed")} disabled={disabled || !summary?.failedFiles}><ArrowRotateRight aria-hidden />Rerun failed</Button>
+            <Button variant="outline" onClick={() => void rerun("snapshots")} disabled={disabled}><Camera aria-hidden />Update snapshots</Button>
           </div>
         </div>
-        {view?.running && <progress value={view.completed} max={view.scheduled || 1} aria-label="Files completed" />}
-        <div className="metrics">
-          {[
-            ["Files", view?.files.length, "neutral"],
-            ["Failed files", summary?.failedFiles, "fail"],
-            ["Passed", summary?.passedTests, "pass"],
-            ["Failed", summary?.failedTests, "fail"],
-            ["Skipped", summary?.skippedTests, "neutral"],
-            ["Todo", summary?.todoTests, "neutral"],
-          ].map(([label, value, tone]) => <div key={label} data-tone={tone}><strong>{value ?? "—"}</strong><span>{label}</span></div>)}
-        </div>
+        {view?.running && <ProgressBar label="Files completed" value={view.completed} maxValue={view.scheduled || 1}
+          valueLabel={`${view.completed} / ${view.scheduled}`} />}
+        {summary && <TestSummary summary={summary} />}
         {action && <p className="action-message" role="status">{action}</p>}
         {view?.errors.map((message, i) => <Failure key={i} error={{ message }} />)}
       </section>
       <div className="workspace">
         <aside className="explorer" aria-labelledby="explorer-heading">
-          <div className="explorer-header"><h2 id="explorer-heading">Files</h2><Badge>{files.length}</Badge></div>
-          <div className="filters">
-            <input type="search" aria-label="Filter files or tests" placeholder="Filter files or tests…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <div className="explorer-header">
+            <h2 id="explorer-heading">Test files</h2><Badge>{files.length}</Badge>
             <ChoiceSelect aria-label="Filter by status" choices={statuses} value={status} onChange={setStatus}
-              labelFor={(id) => labels[id]} />
+              labelFor={(id) => labels[id]} iconFor={(id) => id === "all" ? <ListUl aria-hidden /> : <Status state={id} decorative />} />
           </div>
+          <SearchField aria-label="Filter files or tests" placeholder="Filter files or tests…" clearLabel="Clear search"
+            value={query} onChange={setQuery} />
           <ul className="files">
-            {files.map((item) => <li key={fileKey(item)}>
-              <button onClick={() => select(fileKey(item))} aria-current={item === file ? "true" : undefined}>
-                <Status state={item.state} />
-                <span><strong>{item.path}</strong><small>{[item.project, item.instance].filter(Boolean).join(" · ")}</small></span>
-                <span className="time">{item.state === "queued" ? "—" : milliseconds(item.durationMs)}</span>
-              </button>
-            </li>)}
+            {files.map((item) => {
+              const filenameStart = item.path.lastIndexOf("/") + 1;
+              const context = [item.path.slice(0, filenameStart), item.project, item.instance].filter(Boolean);
+              return <li key={fileKey(item)}>
+                <button onClick={() => select(fileKey(item))} aria-current={item === file ? "true" : undefined}>
+                  <Status state={item.state} />
+                  <span>
+                    <strong>{item.path.slice(filenameStart)}</strong>
+                    {context.length > 0 && <small>{context.join(" · ")}</small>}
+                  </span>
+                  <span className="time">{item.state === "queued" ? "—" : milliseconds(item.durationMs)}</span>
+                </button>
+              </li>;
+            })}
           </ul>
         </aside>
         {file ? <FileDetails key={fileKey(file)} file={file} rerun={() => void rerun(`file/${file.target}`)} disabled={disabled} />

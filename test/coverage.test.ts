@@ -1,4 +1,5 @@
 import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -33,6 +34,12 @@ async function scenario(run: (config: ResolvedLightningConfig) => Promise<void>)
 }
 
 describe("source-mapped V8 coverage", () => {
+  test("replays transforms with the same Rolldown version as Nasti", () => {
+    const require = createRequire(import.meta.url);
+    const fromNasti = createRequire(require.resolve("@nasti-toolchain/nasti"));
+    expect(require("rolldown/package.json").version).toBe(fromNasti("rolldown/package.json").version);
+  });
+
   test("captures only project scripts and tolerates missing or malformed source maps", async () => {
     const session = new CoverageSession(root);
     await session.start();
