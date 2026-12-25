@@ -226,8 +226,17 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
   await page.getByText("expected 1 to be 2", { exact: false }).first().waitFor();
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 1);
+  await page.getByRole("heading", { name: "3 tests", exact: true }).waitFor();
+  const trace = page.getByRole("button", { name: "Stack trace" });
+  assert.equal(await trace.getAttribute("aria-expanded"), "false");
+  await trace.press("Enter");
+  await page.locator(".failure pre").filter({ hasText: "one.case.ts" }).waitFor();
   await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).click();
   await page.getByText("browser facts", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.evaluate(() => { document.documentElement.style.removeProperty("font-size"); });
   await page.setViewportSize({ width: 390, height: 720 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   const state = await api("state", { headers });
@@ -237,6 +246,9 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   const mode = page.getByRole("button", { name: / Mode$/ });
   const palette = page.getByRole("button", { name: / Palette$/ });
   const status = page.getByRole("button", { name: /Filter by status/ });
+  for (const trigger of [style, mode, palette, status]) {
+    assert.equal(await trigger.and(page.locator(".zx-select-trigger")).count(), 1);
+  }
   const listbox = page.getByRole("listbox");
   async function choose(trigger, label) {
     await trigger.click();
@@ -268,6 +280,10 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
   assert.equal(await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).count(), 0);
   await choose(status, "All states");
+  await page.getByRole("searchbox").fill("missing test");
+  await page.getByRole("heading", { name: "No matching files" }).waitFor();
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await page.getByRole("heading", { name: "browser.case.ts" }).waitFor();
   const styles = ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"];
   await choose(mode, "light");
   await page.locator('html[data-zx-color-mode="light"]').waitFor({ state: "attached" });

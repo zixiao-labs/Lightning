@@ -54,7 +54,7 @@ export default defineConfig([
       onlyBundle: [
         "react", "react-dom", "scheduler",
         "@zixiao-labs/ui-kits-react", "@material/material-color-utilities", "@gravity-ui/icons",
-        "react-aria-components", "react-aria", "react-stately", "@internationalized/string", "clsx", "use-sync-external-store",
+        "react-aria-components", "react-aria", "react-stately", "@internationalized/number", "@internationalized/string", "clsx", "use-sync-external-store",
         "@vgpu/core", "@vgpu/wgsl", "vgpu",
       ],
     },
@@ -65,7 +65,7 @@ export default defineConfig([
       "src/ui/test-ui.css",
       { from: fileURLToPath(uiKitStyles), rename: "ui-kit.css" },
       { from: fileURLToPath(new URL("LICENSE.glisse", uiKitStyles)), rename: "LICENSE-Glisse.txt" },
-      { from: "docs/brand/lightning-mark.svg", rename: "lightning.svg" },
+      { from: "docs/brand/icons/lightning-icon.svg", rename: "lightning.svg" },
     ],
   },
 ]);
