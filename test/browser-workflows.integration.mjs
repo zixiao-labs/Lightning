@@ -226,8 +226,17 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
   await page.getByText("expected 1 to be 2", { exact: false }).first().waitFor();
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 1);
+  await page.getByRole("heading", { name: "3 tests", exact: true }).waitFor();
+  const trace = page.getByRole("button", { name: "Stack trace" });
+  assert.equal(await trace.getAttribute("aria-expanded"), "false");
+  await trace.press("Enter");
+  await page.locator(".failure pre").filter({ hasText: "one.case.ts" }).waitFor();
   await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).click();
   await page.getByText("browser facts", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.evaluate(() => { document.documentElement.style.removeProperty("font-size"); });
   await page.setViewportSize({ width: 390, height: 720 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   const state = await api("state", { headers });
@@ -237,6 +246,9 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   const mode = page.getByRole("button", { name: / Mode$/ });
   const palette = page.getByRole("button", { name: / Palette$/ });
   const status = page.getByRole("button", { name: /Filter by status/ });
+  for (const trigger of [style, mode, palette, status]) {
+    assert.equal(await trigger.and(page.locator(".zx-select-trigger")).count(), 1);
+  }
   const listbox = page.getByRole("listbox");
   async function choose(trigger, label) {
     await trigger.click();
@@ -268,6 +280,10 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.getByRole("heading", { name: "one.case.ts" }).waitFor();
   assert.equal(await page.getByRole("button", { name: /browser.case.ts.*third.*desk/ }).count(), 0);
   await choose(status, "All states");
+  await page.getByRole("searchbox").fill("missing test");
+  await page.getByRole("heading", { name: "No matching files" }).waitFor();
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await page.getByRole("heading", { name: "browser.case.ts" }).waitFor();
   const styles = ["clean", "endfield", "hepo", "hepo-interior", "minimal", "soft", "brutalist"];
   await choose(mode, "light");
   await page.locator('html[data-zx-color-mode="light"]').waitFor({ state: "attached" });
@@ -313,20 +329,27 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   assert.equal(await palette.innerText(), "紫霄 · 优化深色");
   await page.getByRole("button", { name: "Rerun failed" }).click();
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 2);
-  await writeFile(path.join(dir, "leaf.ts"), "export const value = 2;");
+  await writeFile(path.join(dir, "leaf.ts"), 'throw new TypeError("Error");');
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 3);
+  await page.getByText("0 Failed", { exact: true }).waitFor();
+  assert.equal(await page.locator(".failure > pre").textContent(), "TypeError: Error");
+  const failedFile = page.locator(".results").getByText("1 file failed", { exact: true });
+  await failedFile.waitFor();
+  await writeFile(path.join(dir, "leaf.ts"), "export const value = 2;");
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 4);
   await page.getByRole("button", { name: "Rerun failed", disabled: true }).waitFor();
+  await failedFile.waitFor({ state: "hidden" });
   await page.getByRole("searchbox").fill("independent");
   await page.getByRole("heading", { name: "two.case.ts" }).waitFor();
   await page.getByRole("button", { name: "Rerun file" }).click();
-  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 4);
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 5);
   assert.equal((run.output().match(/independent/g) ?? []).length, 2);
 
   await writeFile(path.join(dir, "two.case.ts"), (await readFile(path.join(dir, "two.case.ts"), "utf8")).replace('"old"', '"updated"'));
-  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 5);
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 6);
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Update snapshots" }).click();
-  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 6);
+  await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 7);
   assert.match(await readFile(path.join(dir, "__snapshots__", "two.case.ts.snap"), "utf8"), /updated/);
   assert.deepEqual(pageErrors, []);
   run.child.kill("SIGTERM");
