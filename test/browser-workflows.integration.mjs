@@ -58,6 +58,55 @@ async function finish(run) {
   return result;
 }
 
+test("Chromium connects browser spans to the coordinator and flushes before closing the page", { timeout: 30000 }, async t => {
+  const dir = await temporaryFixture(t);
+  await writeFile(path.join(dir, "lightning.config.mjs"), `export default { test: {
+    browser: { enabled: true },
+    experimental: { openTelemetry: { enabled: true, sdkPath: "./otel.mjs", browserSdkPath: "./web.ts" } },
+  } };`);
+  await writeFile(path.join(dir, "otel.mjs"), `
+    import { NodeTracerProvider, SimpleSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace-node";
+    const exporter = new InMemorySpanExporter();
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    provider.register();
+    export default { async shutdown() {
+      const file = exporter.getFinishedSpans().find(s => s.name === "lightning.file");
+      console.log("FILE=" + file.spanContext().spanId);
+      await provider.shutdown();
+    } };`);
+  await writeFile(path.join(dir, "web.ts"), `
+    import { WebTracerProvider, SimpleSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace-web";
+    const exporter = new InMemorySpanExporter();
+    const provider = new WebTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    provider.register();
+    export default { async shutdown() {
+      const spans = exporter.getFinishedSpans();
+      const tests = spans.find(s => s.name === "lightning.tests");
+      const test = spans.find(s => s.name === "lightning.test");
+      if (test.parentSpanContext.spanId !== tests.spanContext().spanId) throw new Error("lost test parent");
+      const custom = spans.find(s => s.name === "custom");
+      if (custom.parentSpanContext.spanId !== test.spanContext().spanId) throw new Error("lost custom parent");
+      await provider.shutdown();
+      await new Promise(r => setTimeout(r, 20));
+      console.log("PARENT=" + tests.parentSpanContext.spanId);
+    } };`);
+  await writeFile(path.join(dir, "traced.spec.ts"), `
+    import { test } from "vitest";
+    import { trace } from "@opentelemetry/api";
+    import { value } from "./value";
+    test("traced", () => {
+      trace.getTracer("app").startSpan("custom").end();
+      if (value() !== 1) throw new Error("bad dependency");
+    });`);
+  const run = start(["run", "--root", dir, "--profile", "traced.spec"]);
+  t.after(() => { if (run.child.exitCode === null) run.child.kill("SIGKILL"); });
+  assert.equal((await finish(run)).code, 0, run.output());
+  const file = run.output().match(/FILE=([a-f0-9]{16})/)?.[1];
+  assert.ok(file, run.output());
+  assert.equal(run.output().match(/PARENT=([a-f0-9]{16})/)?.[1], file, run.output());
+  assert.match(run.output(), /Import Duration Breakdown[\s\S]*value.ts/);
+});
+
 test("Chromium coverage reports executed project JavaScript", { timeout: 30000 }, async (t) => {
   const dir = await temporaryFixture(t);
   const run = start(["run", "--root", dir, "--coverage"]);
@@ -176,7 +225,7 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   const dir = await temporaryFixture(t);
   await writeFile(path.join(dir, "lightning.config.mjs"), `export default { test: {
     ui: true, projects: [
-      { test: { name: "first", include: ["one.case.ts"] } },
+      { test: { name: "first", include: ["one.case.ts"], experimental: { importDurations: true } } },
       { test: { name: "second", include: ["two.case.ts"] } },
       { test: { name: "third", include: ["browser.case.ts"], browser: {
         enabled: true, instances: [{ browser: "chromium", name: "desk" }],
@@ -227,6 +276,10 @@ test("Test UI watches Node and browser projects, reruns, and renders every UI Ki
   await page.getByText("expected 1 to be 2", { exact: false }).first().waitFor();
   await waitFor(run, (out) => (out.match(/Watch ready/g) ?? []).length === 1);
   await page.getByRole("heading", { name: "3 tests", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Timing breakdown" }).click();
+  const modules = page.getByRole("table", { name: "Slowest imports (ms)" });
+  await modules.getByRole("rowheader", { name: "leaf.ts" }).waitFor();
+  await modules.getByRole("rowheader", { name: "middle.ts" }).waitFor();
   const trace = page.getByRole("button", { name: "Stack trace" });
   assert.equal(await trace.getAttribute("aria-expanded"), "false");
   await trace.press("Enter");

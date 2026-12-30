@@ -228,6 +228,8 @@ export interface FileResult {
   projectName?: string;
   /** Per-file phase timings used by the default duration summary. */
   durationBreakdown?: DurationBreakdown;
+  /** Opt-in module timings during test collection. */
+  importDurations?: ImportDuration[];
   /** Raw V8 script coverage collected for this file, when coverage is enabled. */
   coverage?: V8CoverageScript[];
   /** Instrumented original-source counters from the optional Istanbul provider. */
@@ -236,11 +238,37 @@ export interface FileResult {
 
 /** Accumulated phase times; phases overlap and parallel work may exceed wall time. */
 export interface DurationBreakdown {
+  /** Launching an isolated worker and preparing its server. */
+  workerMs?: number;
   transformMs: number;
   setupMs: number;
   importMs: number;
   testsMs: number;
   environmentMs: number;
+}
+
+export interface ImportDuration {
+  id: string;
+  selfMs: number;
+  totalMs: number;
+  transformMs: number;
+}
+
+export interface OpenTelemetryOptions {
+  enabled?: boolean;
+  /** Native Node module exporting a started SDK with shutdown(). */
+  sdkPath?: string;
+  /** Optional browser SDK module served by the project's dev server. */
+  browserSdkPath?: string;
+}
+
+export interface ExperimentalOptions {
+  /** Show phase shares and performance suggestions in the default reporter. */
+  diagnostics?: boolean;
+  /** Collect module timings. Set print to show the slowest modules. */
+  importDurations?: boolean | { print?: boolean; limit?: number };
+  /** One SDK configuration for the entire workspace. */
+  openTelemetry?: OpenTelemetryOptions;
 }
 
 export interface RunSummary {
@@ -263,6 +291,8 @@ export interface Reporter {
 
 /** Lightning-specific test options layered on top of the Nasti config. */
 export interface TestOptions {
+  /** Base directory for test discovery, relative to the project root. */
+  dir?: string;
   /** Glob(s) for discovering spec files. */
   include?: string[];
   /** Glob(s) excluded from discovery. */
@@ -272,6 +302,11 @@ export interface TestOptions {
   projects?: ProjectEntry[];
   /** Maximum files executing concurrently. poolOptions remains a legacy alias. */
   maxWorkers?: number;
+  /** Set false to run one file at a time without giving up isolation. */
+  fileParallelism?: boolean;
+  /** Node arguments for isolated threads and forks. */
+  execArgv?: string[];
+  experimental?: ExperimentalOptions;
   /** Run declaration test files through TypeScript, never through the runtime. */
   typecheck?: { enabled?: boolean; tsconfig?: string };
   /** Benchmark JSON baseline paths and maximum allowed throughput regression (%). */
@@ -326,6 +361,15 @@ export interface LightningConfig extends NastiConfig {
 /** Fully-resolved config the orchestrator runs against. */
 export interface ResolvedLightningConfig {
   root: string;
+  dir: string;
+  fileParallelism: boolean;
+  execArgv?: string[];
+  experimental: {
+    diagnostics: boolean;
+    suggestSharedRunner: boolean;
+    importDurations?: { print: boolean; limit: number };
+    openTelemetry?: { sdkPath: string; browserSdkPath?: string };
+  };
   include: string[];
   exclude: string[];
   typecheck: { enabled: boolean; tsconfig?: string };

@@ -31,6 +31,8 @@ export function defineConfig(config: LightningConfig): LightningConfig {
 
 import { finishCollection, startCollection } from "../runtime/collect.ts";
 import { runSuiteTree } from "../runtime/run.ts";
+import { startImportTiming } from "../runtime/import-timing.ts";
+import { Trace, requireSdk } from "../runtime/trace.ts";
 import { installGlobals } from "../runtime/globals.ts";
 import { cleanupViState } from "../mock/index.ts";
 import {
@@ -70,6 +72,9 @@ function captureBrowserErrors() {
 export const __lightning_browser__ = {
   startCollection,
   finishCollection,
+  startImportTiming,
+  Trace,
+  requireSdk,
   runSuiteTree,
   installGlobals,
   startSnapshotSession,

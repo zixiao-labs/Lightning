@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { importConfig } from "../config/load.ts";
 import type { BuiltinReporter, FileResult, Reporter, ReporterConfig, ResolvedLightningConfig, RunSummary, TestResult } from "../types.ts";
 import { createDefaultReporter, printSummary } from "./default.ts";
+import { formatPerformance } from "./performance.ts";
 
 const BUILTIN = new Set<string>(["default", "verbose", "dot", "json", "junit", "tap", "github-actions"]);
 
@@ -13,7 +14,7 @@ export interface ReporterManager extends Reporter {
   onFinished(files: FileResult[], summary: RunSummary): Promise<void>;
 }
 
-export async function createReporterManager(config: ResolvedLightningConfig): Promise<ReporterManager> {
+export async function createReporterManager(config: ResolvedLightningConfig, projects = [config]): Promise<ReporterManager> {
   const reporterConfigs = config.reporters.length ? config.reporters : ["default"];
   const errors: Error[] = [];
   const reporters = await Promise.all(reporterConfigs.map(async (r) => ({
@@ -29,6 +30,13 @@ export async function createReporterManager(config: ResolvedLightningConfig): Pr
     },
     async onFinished(files, summary) {
       for (const { label, reporter } of reporters) await callReporter(label, "onFinished", () => reporter.onFinished?.(files, summary), errors);
+      if (reporterConfigs.some(id => id === "default" || id === "verbose" || id === "dot")) {
+        for (const project of projects) {
+          if (!project.experimental.diagnostics && !project.experimental.importDurations?.print) continue;
+          const output = formatPerformance(project, files.filter(file => file.projectName === project.projectName));
+          if (output) console.log(output);
+        }
+      }
       if (errors.length) throw new AggregateError(errors, `Reporter hooks failed:\n${errors.map((error) => error.message).join("\n")}`);
     },
   };

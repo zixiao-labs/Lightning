@@ -1,7 +1,22 @@
-import type { FileResult, RunSummary } from "../types.ts";
+import type { DurationBreakdown, FileResult, RunSummary } from "../types.ts";
 
 export function fileFailed(file: FileResult): boolean {
   return Boolean(file.error || file.unhandledErrors?.length || file.results.some((r) => r.state === "fail"));
+}
+
+export function sumDurations(files: FileResult[]): DurationBreakdown | undefined {
+  let total: DurationBreakdown | undefined;
+  for (const { durationBreakdown: phase } of files) {
+    if (!phase) continue;
+    total ??= { transformMs: 0, setupMs: 0, importMs: 0, testsMs: 0, environmentMs: 0 };
+    if (phase.workerMs !== undefined) total.workerMs = (total.workerMs ?? 0) + phase.workerMs;
+    total.transformMs += phase.transformMs;
+    total.setupMs += phase.setupMs;
+    total.importMs += phase.importMs;
+    total.testsMs += phase.testsMs;
+    total.environmentMs += phase.environmentMs;
+  }
+  return total;
 }
 
 export function createRunSummary(files: FileResult[], durationMs: number): RunSummary {
@@ -14,22 +29,8 @@ export function createRunSummary(files: FileResult[], durationMs: number): RunSu
     todoTests: 0,
     durationMs,
   };
-  if (files.some((file) => file.durationBreakdown)) {
-    summary.durationBreakdown = files.reduce(
-      (total, file) => {
-        const breakdown = file.durationBreakdown;
-        if (breakdown) {
-          total.transformMs += breakdown.transformMs;
-          total.setupMs += breakdown.setupMs;
-          total.importMs += breakdown.importMs;
-          total.testsMs += breakdown.testsMs;
-          total.environmentMs += breakdown.environmentMs;
-        }
-        return total;
-      },
-      { transformMs: 0, setupMs: 0, importMs: 0, testsMs: 0, environmentMs: 0 },
-    );
-  }
+  const breakdown = sumDurations(files);
+  if (breakdown) summary.durationBreakdown = breakdown;
   for (const f of files) {
     for (const r of f.results) {
       if (r.state === "pass") summary.passedTests++;

@@ -210,6 +210,11 @@ h1 { font-size: clamp(1.75rem, 3vw, 2.25rem); letter-spacing: -.035em; }
 .timings { display: flex; flex-wrap: wrap; gap: .75rem 2rem; }
 .timings dt { text-transform: capitalize; }
 .timings dd { margin: .25rem 0 0; color: var(--zx-text); }
+.module-timings { overflow-x: auto; margin-top: 1rem; }
+.module-timings table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.module-timings caption { text-align: left; color: var(--zx-text); }
+.module-timings :is(th, td) { text-align: right; padding: .5rem; border-bottom: 1px solid var(--divider); }
+.module-timings th:first-child { text-align: left; padding-left: 0; overflow-wrap: anywhere; min-width: 8rem; }
 
 @container (max-width: 60rem) {
   .results { grid-template-columns: auto 1fr; gap: .875rem 1.25rem; }

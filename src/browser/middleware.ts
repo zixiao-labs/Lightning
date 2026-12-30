@@ -11,11 +11,14 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DurationBreakdown, TestResult } from "../types.ts";
+import type { TraceCarrier } from "../runtime/trace.ts";
 import { testerHtml } from "./client.ts";
 
 /** What the in-page entry needs to run one spec file. */
 export interface BrowserRunPayload {
   testUrl: string;
+  profileImports?: boolean;
+  telemetry?: { sdkUrl: string; carrier: TraceCarrier };
   testTimeout: number;
   retry: number;
   repeats: number;
@@ -31,6 +34,7 @@ export interface BrowserResultMessage {
   token: string;
   durationMs: number;
   durationBreakdown?: DurationBreakdown;
+  importMeasurements?: [string, number][];
   results?: TestResult[];
   partial?: boolean;
   error?: { message: string; stack?: string };

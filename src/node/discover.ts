@@ -19,7 +19,7 @@ export function filterFiles(files: string[], filters: string[]): string[] {
 
 export async function discover(config: ResolvedLightningConfig, filters: string[], include = config.include) {
   const files = await glob(include, {
-    cwd: config.root, ignore: config.exclude, absolute: true, dot: false, followSymbolicLinks: false,
+    cwd: config.dir, ignore: config.exclude, absolute: true, dot: false, followSymbolicLinks: false,
   });
   return filterFiles(files.sort(), filters);
 }

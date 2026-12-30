@@ -6,12 +6,15 @@ import type { FileResult, TestError } from "../types.ts";
 import type { FileView, RunRequest, WatchView } from "../ui/protocol.ts";
 import { createReporterManager } from "../reporters/index.ts";
 import { createRunSummary, fileFailed } from "../reporters/summary.ts";
+import { topImports } from "../reporters/performance.ts";
 import { detectGlobalOnly } from "./only.ts";
 import { discoverRuntime, filterFiles } from "./discover.ts";
 import { applyShard } from "./sharding.ts";
 import { normalizePath } from "./path-utils.ts";
 import { checkCoverageOutputConflicts, reportRunCoverage } from "./run-coverage.ts";
 import { createWatchProject, type WatchProject } from "./watch-project.ts";
+import { withTelemetry } from "./telemetry.ts";
+import type { Trace } from "../runtime/trace.ts";
 import { realClearTimeout, realSetTimeout } from "../utils/real-timers.ts";
 
 interface Target {
@@ -37,7 +40,12 @@ export interface WatchOptions {
   clearScreen?: boolean;
 }
 
-export async function watchTests({ workspace, fileFilters, clearScreen = true }: WatchOptions): Promise<void> {
+export function watchTests(options: WatchOptions): Promise<void> {
+  return withTelemetry(options.workspace.rootConfig.experimental.openTelemetry?.sdkPath,
+    telemetry => watchWorkspace(options, telemetry));
+}
+
+async function watchWorkspace({ workspace, fileFilters, clearScreen = true }: WatchOptions, telemetry: Trace) {
   const { entries, rootConfig } = workspace;
   if (entries.some(({ config }) => config.typecheck.enabled)) {
     throw new Error("Type tests are run-only; use lightning run --typecheck.");
@@ -92,6 +100,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
               : result.results.some((test) => test.state === "todo") ? "todo" : "skip",
           durationMs: result?.durationMs ?? 0,
           ...(result?.durationBreakdown ? { durationBreakdown: result.durationBreakdown } : {}),
+          ...(result?.importDurations ? { importDurations: result.importDurations } : {}),
           errors: [...(result?.error ? [result.error] : []), ...result?.unhandledErrors ?? []].map(errorInfo),
           tests: (result?.results ?? []).map(({ error, attempts, ...test }) => ({
             ...test,
@@ -140,7 +149,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     timer = realSetTimeout(() => { timer = undefined; drain(); }, rootConfig.watchDebounce);
   }
 
-  async function run() {
+  async function run(trace: Trace) {
     const all = requestAll;
     const selected = requests;
     const snapshotFilters = snapshotScopes;
@@ -203,7 +212,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     }
     try {
       if (clearScreen && process.stdout.isTTY) process.stdout.write("\x1Bc");
-      const reporter = await createReporterManager(rootConfig);
+      const reporter = await createReporterManager(rootConfig, entries.map(entry => entry.config));
       await reporter.onStart(scheduled, rootConfig.root);
       const results: FileResult[] = [];
       for (const { project, runner, targets, files, changed, snapshotFiles, projectFiles } of plans) {
@@ -217,7 +226,11 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
         async function onFileDone(result: FileResult) {
           const target = targets.get(result.filepath)!;
           const instance = result.browserInstance ?? "";
-          target.results.set(instance, stripCoverage(result));
+          const retained = stripCoverage(result);
+          if (config.experimental.importDurations && retained.importDurations) {
+            retained.importDurations = topImports(config.root, [result], config.experimental.importDurations.limit);
+          }
+          target.results.set(instance, retained);
           target.pending.delete(instance);
           // Retain coverage-free results for all files; partial reruns must not erase other failures.
           completed++;
@@ -230,12 +243,12 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
         for (const [batch, updateSnapshots] of [[normalFiles, false], [updateFiles, true]] as const) {
           if (signal.aborted) return;
           if (batch.length) fileResults.push(...await runner.run(
-            { ...config, updateSnapshots }, batch, changed, hasGlobalOnly, signal, onFileDone,
+            { ...config, updateSnapshots }, batch, changed, hasGlobalOnly, signal, onFileDone, trace,
           ));
         }
         if (signal.aborted) return;
         results.push(...fileResults);
-        const { complete, failure } = await reportRunCoverage(config, fileResults, projectFiles);
+        const { complete, failure } = await reportRunCoverage(config, fileResults, projectFiles, trace);
         if (signal.aborted) return;
         if (complete) project.coverageFailure = failure;
         revision++;
@@ -245,7 +258,9 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
         await reporter.onFileDone(failure);
       }
       duration = performance.now() - start;
-      await reporter.onFinished(results, createRunSummary(results, duration));
+      const summary = createRunSummary(results, duration);
+      trace.summary(summary);
+      await reporter.onFinished(results, summary);
       previousGlobalOnly = hasGlobalOnly;
       process.stdout.write(browserOnly ? "\nBrowser watch ready\n" : "\nWatch ready\n");
     } finally {
@@ -259,7 +274,7 @@ export async function watchTests({ workspace, fileFilters, clearScreen = true }:
     if (!ready || signal.aborted || active) return;
     const manual = requestAll || snapshotScopes.length || requests.size;
     if (!manual && (timer || !projects.some(({ runner }) => runner.dirty.size))) return;
-    active = run().catch((error) => {
+    active = telemetry.run("run", { "test.watch": true }, run).catch((error) => {
       if (!signal.aborted) {
         errors.push(error instanceof Error ? error.message : String(error));
         revision++;

@@ -5,6 +5,7 @@ import { BrowserTestHub } from "../browser/middleware.ts";
 import { createBrowserApiPlugin } from "../browser/plugin.ts";
 import { runFilesInBrowser, validateBrowserCoverage } from "../browser/pool.ts";
 import { runTestFile } from "../runtime/file-runner.ts";
+import type { Trace } from "../runtime/trace.ts";
 import { DependencyGraph, createDepTrackerPlugin } from "./dep-graph.ts";
 import { normalizePath } from "./path-utils.ts";
 import { createTestServer } from "./test-server.ts";
@@ -48,7 +49,7 @@ export async function createWatchProject(config: ResolvedLightningConfig, onChan
     config, graph, dirty,
     async run(
       effective: ResolvedLightningConfig, files: string[], changed: string[], hasGlobalOnly: boolean,
-      signal: AbortSignal, onFileDone: (file: FileResult) => Promise<void>,
+      signal: AbortSignal, onFileDone: (file: FileResult) => Promise<void>, trace: Trace,
     ) {
       const relevant = new Set(files);
       for (const file of changed) {
@@ -70,11 +71,11 @@ export async function createWatchProject(config: ResolvedLightningConfig, onChan
       } finally {
         invalidating = false;
       }
-      if (hub) return runFilesInBrowser({ config: effective, files, hasGlobalOnly, server, hub, signal, onFileDone });
+      if (hub) return runFilesInBrowser({ config: effective, files, hasGlobalOnly, server, hub, signal, onFileDone, trace });
       const results: FileResult[] = [];
       for (const file of files) {
         if (signal.aborted) break;
-        const result = await runTestFile({ config: effective, file, server, hasGlobalOnly }).catch((error) => ({
+        const result = await runTestFile({ config: effective, file, server, hasGlobalOnly, trace }).catch((error) => ({
           ...errorFileResult(file, error),
           ...(effective.projectName ? { projectName: effective.projectName } : {}),
         }));

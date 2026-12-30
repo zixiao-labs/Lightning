@@ -120,9 +120,26 @@ single saves, set `test.watchDebounce` at the workspace root or run
 `lightning watch --watch-debounce 20`. The CLI flag takes precedence. A shorter
 delay can split a multi-file save into several runs; `0` schedules the next turn.
 
-The default reporter's `Duration` line includes transform, setup, import, test and
-environment timings. These are accumulated phase measurements, not a wall-time
-partition, so they can exceed the total when work overlaps or runs concurrently.
+## Test performance and OpenTelemetry
+
+```sh
+pnpm exec lightning run --profile
+pnpm exec lightning --ui --profile
+pnpm exec lightning run --dir tests --no-file-parallelism
+```
+
+`Duration` separates worker startup, environment, setup, transform, import and
+test time. `--profile` shows the phase shares for each project and ranks slow
+imports by module. Open **Timing breakdown** in the Test UI to inspect an
+individual file. Use `--diagnostics` for phase shares without module probes.
+Serial files keep their isolation; `--no-isolate` instead shares the inline
+runner and module state. Compare wall time without profiling before adopting a change.
+
+For distributed traces, set `test.experimental.openTelemetry` to
+`{ enabled: true, sdkPath: "./otel.mjs" }` in the workspace config. The module
+must start and default-export your SDK. Lightning does not load the optional
+OpenTelemetry API or send traces by default. See the [configuration guide](docs/configuration.mdx#opentelemetry)
+for a working SDK, browser setup, and [CPU/heap profiling](docs/configuration.mdx#test-performance).
 
 ## Runtime
 

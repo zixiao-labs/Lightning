@@ -7,12 +7,20 @@ export const COMPATIBILITY_ALIASES: Record<string, string> = {
   "@jest/globals": "@lightning-js/lightning",
 };
 
+// Nasti includes the bundler-only "module" condition even for external SSR
+// imports. The API's module entry has extensionless imports Node cannot load.
+// Resolve only actual imports, using the same native entry as the Node SDK.
+const NODE_ALIASES = {
+  ...COMPATIBILITY_ALIASES,
+  get "@opentelemetry/api"() { return import.meta.resolve("@opentelemetry/api"); },
+};
+
 /** Rewrite only import/export sources, not comments or ordinary string values. */
 export async function rewriteCompatibilityImports(code: string, id: string): Promise<string> {
   return (await rewriteImportSources(code, id)).code;
 }
 
-export async function rewriteImportSources(code: string, id: string, aliases: Record<string, string> = COMPATIBILITY_ALIASES) {
+export async function rewriteImportSources(code: string, id: string, aliases: Record<string, string> = NODE_ALIASES) {
   if (!Object.keys(aliases).some((alias) => code.includes(alias))) return { code, map: null };
   const { parseSync } = await import("rolldown/utils");
   const result = parseSync(id, code);
@@ -50,7 +58,7 @@ export function createCompatibilityPlugin(): NastiPlugin {
     enforce: "pre",
     async transform(code, id) {
       if (!/\.[cm]?[jt]sx?$/.test(id.split("?")[0] ?? id)) return null;
-      const next = await rewriteImportSources(code, id);
+      const next = await rewriteImportSources(code, id, this.environment?.consumer === "server" ? NODE_ALIASES : COMPATIBILITY_ALIASES);
       return next.code === code ? null : next;
     },
   };

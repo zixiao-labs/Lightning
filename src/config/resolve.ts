@@ -25,6 +25,7 @@ import type {
 } from "../types.ts";
 import { createMockTransformPlugin } from "../mock/index.ts";
 import { createCompatibilityPlugin } from "../node/compatibility.ts";
+import { createImportTimingPlugin } from "../node/import-timing.ts";
 import { mapJestConfig } from "./compat.ts";
 import { createIstanbulCoveragePlugin } from "../coverage/istanbul.ts";
 import { importConfig, type ConfigBundles } from "./load.ts";
@@ -70,6 +71,11 @@ const DEFAULT_COVERAGE_INCLUDE = ["**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}"];
 /** CLI flags that override file/default config. */
 export interface ConfigOverrides {
   root?: string;
+  dir?: string;
+  fileParallelism?: boolean;
+  diagnostics?: boolean;
+  importDurations?: boolean;
+  openTelemetry?: boolean;
   config?: string;
   globals?: boolean;
   ui?: boolean;
@@ -372,6 +378,7 @@ function mergeTestOptions(
   return {
     ...(base ?? {}),
     ...(project ?? {}),
+    experimental: { ...base?.experimental, ...project?.experimental },
     poolOptions: {
       ...(base?.poolOptions ?? {}),
       ...(project?.poolOptions ?? {}),
@@ -393,6 +400,35 @@ function mergeTestOptions(
 function resolveRoot(cwd: string, root: string | undefined): string {
   if (!root) return cwd;
   return path.isAbsolute(root) ? root : path.resolve(cwd, root);
+}
+
+function resolveExperimental(
+  test: TestOptions,
+  overrides: ConfigOverrides,
+): ResolvedLightningConfig["experimental"] {
+  const options = test.experimental;
+  const durations = options?.importDurations;
+  if (durations !== undefined && typeof durations !== "boolean" &&
+      (!durations || typeof durations !== "object" || Array.isArray(durations))) {
+    throw new Error("Invalid experimental.importDurations: expected a boolean or options object.");
+  }
+  const settings = typeof durations === "object" ? durations : undefined;
+  const diagnostics = overrides.diagnostics ?? options?.diagnostics ?? false;
+  if (typeof diagnostics !== "boolean") throw new Error("Invalid experimental.diagnostics: expected a boolean.");
+  if (settings?.print !== undefined && typeof settings.print !== "boolean") {
+    throw new Error("Invalid experimental.importDurations.print: expected a boolean.");
+  }
+  const resolved: ResolvedLightningConfig["experimental"] = {
+    diagnostics,
+    suggestSharedRunner: overrides.isolate === undefined && test.isolate === undefined,
+  };
+  if (overrides.importDurations ?? durations) {
+    resolved.importDurations = {
+      print: overrides.importDurations ?? settings?.print ?? false,
+      limit: integerOption(settings?.limit ?? 10, "experimental.importDurations.limit", 1),
+    };
+  }
+  return resolved;
 }
 
 function normalizeReporters(reporters: ReporterConfig[] | undefined): ReporterConfig[] {
@@ -437,6 +473,14 @@ function resolveOne(
   // `loaded.cwd` is process.cwd() or CLI --root. Config/project roots still apply
   // relative to that discovery base so multi-project roots remain distinct.
   const root = resolveRoot(loaded.cwd, configuredRoot);
+  const dir = overrides.dir ?? fileTest.dir ?? ".";
+  if (typeof dir !== "string" || !dir.trim()) throw new Error("Invalid dir: expected a directory path.");
+  const fileParallelism = overrides.fileParallelism ?? fileTest.fileParallelism ?? true;
+  if (typeof fileParallelism !== "boolean") throw new Error("Invalid fileParallelism: expected a boolean.");
+  const execArgv = fileTest.execArgv;
+  if (execArgv !== undefined && (!Array.isArray(execArgv) || execArgv.some(arg => typeof arg !== "string"))) {
+    throw new Error("Invalid execArgv: expected an array of Node arguments.");
+  }
 
   const coverage = resolveCoverage(fileTest.coverage, overrides);
   const shard = resolveShard(overrides.shard ?? fileTest.shard);
@@ -465,6 +509,10 @@ function resolveOne(
 
   const resolved: ResolvedLightningConfig = {
     root,
+    dir: path.resolve(root, dir),
+    fileParallelism,
+    ...(execArgv ? { execArgv } : {}),
+    experimental: resolveExperimental(fileTest, overrides),
     include: fileTest.include ?? DEFAULT_INCLUDE,
     exclude: fileTest.exclude ?? DEFAULT_EXCLUDE,
     typecheck: {
@@ -487,7 +535,7 @@ function resolveOne(
       ? [overrides.reporter]
       : normalizeReporters(fileTest.reporters),
     pool,
-    poolOptions: { maxWorkers },
+    poolOptions: { maxWorkers: fileParallelism ? maxWorkers : 1 },
     isolate: overrides.isolate ?? fileTest.isolate ?? true,
     retry: integerOption(overrides.retry ?? fileTest.retry ?? 0, "retry"),
     repeats: integerOption(overrides.repeats ?? fileTest.repeats ?? 1, "repeats", 1),
@@ -509,6 +557,12 @@ function resolveOne(
     },
   };
   if (namePattern) resolved.testNamePattern = namePattern;
+  if (resolved.experimental.importDurations) {
+    if (runnable && coverage.enabled && coverage.provider === "v8") {
+      throw new Error("Run import profiling separately from V8 coverage: the timing probes change the measured source.");
+    }
+    resolved.nasti.plugins?.push(createImportTimingPlugin());
+  }
   if (coverage.enabled && coverage.provider === "istanbul") {
     resolved.nasti.plugins = [createIstanbulCoveragePlugin(resolved), ...(resolved.nasti.plugins ?? [])];
   }
@@ -661,12 +715,24 @@ export async function resolveWorkerConfig(
 export async function resolveWorkspace(overrides: ConfigOverrides = {}) {
   const loaded = await loadConfig(overrides);
   const entries = await resolveEntries(loaded, overrides);
-  return {
-    // A workspace root supplies reporter/UI settings; only runnable projects
-    // need to have an instance of the requested browser.
-    rootConfig: entries[0]?.overrides.projectIndex === undefined
-      ? entries[0]!.config
-      : resolveOne(loaded, overrides, undefined, undefined, false),
-    entries,
-  };
+  // Reporting and the Node SDK belong to the workspace, not individual leaves.
+  const rootConfig = entries[0]?.overrides.projectIndex === undefined
+    ? entries[0]!.config
+    : resolveOne(loaded, overrides, undefined, undefined, false);
+  const otel = loaded.config.test?.experimental?.openTelemetry;
+  const enabled = overrides.openTelemetry ?? otel?.enabled ?? false;
+  if (typeof enabled !== "boolean") throw new Error("Invalid experimental.openTelemetry.enabled: expected a boolean.");
+  if (enabled) {
+    if (typeof otel?.sdkPath !== "string" || !otel.sdkPath.trim()) {
+      throw new Error("OpenTelemetry requires test.experimental.openTelemetry.sdkPath in the root config.");
+    }
+    const sdkPath = path.resolve(rootConfig.root, otel.sdkPath);
+    const browserSdkPath = otel.browserSdkPath;
+    if (browserSdkPath !== undefined && (typeof browserSdkPath !== "string" || !browserSdkPath.trim())) {
+      throw new Error("Invalid experimental.openTelemetry.browserSdkPath: expected a module path.");
+    }
+    rootConfig.experimental.openTelemetry = { sdkPath, ...(browserSdkPath ? { browserSdkPath } : {}) };
+    for (const { config } of entries) config.experimental.openTelemetry = rootConfig.experimental.openTelemetry;
+  }
+  return { rootConfig, entries };
 }

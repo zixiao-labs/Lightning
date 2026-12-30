@@ -8,6 +8,8 @@ import type {
   TestError,
 } from "../types.ts";
 import type { WorkerRequest, WorkerResponse } from "./rpc.ts";
+import type { Trace } from "../runtime/trace.ts";
+import { fileFailed } from "../reporters/summary.ts";
 
 function toError(value: unknown): TestError {
   if (value instanceof Error)
@@ -29,9 +31,9 @@ export function errorFileResult(file: string, error: unknown): FileResult {
 const workerUrl = new URL("./worker.mjs", import.meta.url);
 let requestId = 1;
 
-async function runThread(request: WorkerRequest): Promise<FileResult> {
+async function runThread(request: WorkerRequest, execArgv?: string[]): Promise<FileResult> {
   const { id, file } = request;
-  const worker = new Worker(workerUrl, { stdout: true, stderr: true });
+  const worker = new Worker(workerUrl, { stdout: true, stderr: true, ...(execArgv ? { execArgv } : {}) });
   worker.stdout?.pipe(process.stdout);
   worker.stderr?.pipe(process.stderr);
 
@@ -69,12 +71,14 @@ async function runThread(request: WorkerRequest): Promise<FileResult> {
   }
 }
 
-async function runFork(request: WorkerRequest): Promise<FileResult> {
+async function runFork(request: WorkerRequest, execArgv?: string[]): Promise<FileResult> {
   const { id, file } = request;
   const child = fork(fileURLToPath(workerUrl), [], {
     stdio: ["ignore", "inherit", "inherit", "ipc"],
     env: process.env,
+    ...(execArgv ? { execArgv } : {}),
   });
+  let reported = false;
   try {
     const response = await new Promise<WorkerResponse>((resolve, reject) => {
       const onMessage = (message: WorkerResponse) => {
@@ -100,17 +104,15 @@ async function runFork(request: WorkerRequest): Promise<FileResult> {
       child.on("exit", onExit);
       child.send(request);
     });
+    reported = true;
     if (response.type === "error") return errorFileResult(file, response.error);
     return response.result;
   } finally {
-    // Attach the "exit" listener *before* killing. Calling `disconnect()` then
-    // `kill()` can make the child exit before we start awaiting, so a late
-    // `once(child, "close")` would miss the event and hang forever — leaving this
-    // promise (and the whole run) pending, which makes the process exit silently
-    // with no reported results. SIGTERM reliably emits "exit".
+    // After a successful send the worker exits itself so Node can write its
+    // profiles. SIGTERM would discard them. Only kill on a broken IPC channel.
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, "exit").catch(() => undefined);
-      child.kill();
+      if (!reported) child.kill();
       await exited;
     }
   }
@@ -121,6 +123,7 @@ async function runInline(
   files: string[],
   hasGlobalOnly: boolean,
   onFileDone: (file: FileResult) => void | Promise<void>,
+  trace: Trace,
 ): Promise<FileResult[]> {
   // Isolated pools load the runtime and Nasti in the worker, not the coordinator.
   const [{ runTestFile }, { createTestServer }] = await Promise.all([
@@ -143,6 +146,7 @@ async function runInline(
           file,
           server,
           hasGlobalOnly,
+          trace,
         });
       } catch (error) {
         result = errorFileResult(file, error);
@@ -171,6 +175,7 @@ async function safeOnFileDone(
 
 export interface RunPoolOptions extends Pick<WorkerRequest, "overrides" | "workerConfig" | "hasGlobalOnly"> {
   config: ResolvedLightningConfig;
+  trace: Trace;
   files: string[];
   onFileDone: (file: FileResult) => void | Promise<void>;
 }
@@ -178,9 +183,9 @@ export interface RunPoolOptions extends Pick<WorkerRequest, "overrides" | "worke
 export async function runFilesInPool(
   options: RunPoolOptions,
 ): Promise<FileResult[]> {
-  const { config, overrides, workerConfig, files, hasGlobalOnly, onFileDone } = options;
+  const { config, overrides, workerConfig, files, hasGlobalOnly, onFileDone, trace } = options;
   if (config.pool === "inline" || !config.isolate) {
-    return runInline(config, files, hasGlobalOnly, onFileDone);
+    return runInline(config, files, hasGlobalOnly, onFileDone, trace);
   }
 
   const results = new Array<FileResult>(files.length);
@@ -193,8 +198,15 @@ export async function runFilesInPool(
       const index = next++;
       const file = files[index];
       if (file === undefined) return;
-      const result = await runOne({
-        type: "run", id: requestId++, file, overrides, workerConfig, hasGlobalOnly,
+      const sdkPath = config.experimental.openTelemetry?.sdkPath;
+      const result = await trace.run("worker", { "test.pool": config.pool }, async worker => {
+        const outcome = await runOne({
+          type: "run", id: requestId++, file, overrides, workerConfig, hasGlobalOnly,
+          startedAt: performance.timeOrigin + performance.now(),
+          ...(sdkPath ? { telemetry: { sdkPath, carrier: worker.carrier() } } : {}),
+        }, config.execArgv);
+        if (sdkPath) worker.result(fileFailed(outcome) ? "fail" : "pass", outcome.error);
+        return outcome;
       }).catch((error) => errorFileResult(file, error));
       results[index] = result;
       await safeOnFileDone(onFileDone, result);

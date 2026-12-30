@@ -101,6 +101,14 @@ async function main() {
   let unhandled;
   let restoreGlobals;
   let runner;
+  let sdk;
+  let trace;
+  let importMeasurements;
+  async function shutdown() {
+    const current = sdk;
+    sdk = undefined;
+    await current?.shutdown();
+  }
   try {
     const configResponse = await fetch("/__lightning__/config?token=" + encodeURIComponent(token));
     if (!configResponse.ok) throw new Error("failed to fetch run config: HTTP " + configResponse.status);
@@ -110,6 +118,11 @@ async function main() {
     try {
       const api = await import("${LIGHTNING_API_URL}");
       runner = api.__lightning_browser__;
+      if (cfg.telemetry) {
+        const otel = await import("/@modules/@opentelemetry/api");
+        sdk = runner.requireSdk((await import(cfg.telemetry.sdkUrl)).default);
+        trace = runner.Trace.from(otel, cfg.telemetry.carrier);
+      }
       unhandled = runner.captureBrowserErrors();
       if (cfg.coverageProvider === "istanbul") runner.startIstanbulCoverage();
 
@@ -122,19 +135,23 @@ async function main() {
 
     let collected;
     const importStart = performance.now();
+    const finishImports = cfg.profileImports && runner.startImportTiming();
     try {
-      await import(cfg.testUrl);
+      const load = () => import(cfg.testUrl);
+      await (trace ? trace.run("import", {}, load) : load());
       collected = runner.finishCollection();
     } catch (error) {
       throw await importErrorDetail(cfg.testUrl, error);
     } finally {
+      if (finishImports) importMeasurements = finishImports();
       durationBreakdown.importMs += performance.now() - importStart;
     }
 
     let results;
     const testsStart = performance.now();
     try {
-      results = await runner.runSuiteTree(collected.root, {
+      const execute = scope => runner.runSuiteTree(collected.root, {
+        trace: scope,
         hasOnly: collected.hasOnly || cfg.hasGlobalOnly,
         defaultTimeout: cfg.testTimeout,
         retry: cfg.retry,
@@ -146,6 +163,7 @@ async function main() {
           runner.cleanupContainers();
         },
       });
+      results = await (trace ? trace.run("tests", {}, execute) : execute());
     } finally {
       durationBreakdown.testsMs += performance.now() - testsStart;
     }
@@ -156,21 +174,25 @@ async function main() {
     }
     const snapshot = runner.finishSnapshotSession();
     runner.cleanupViState();
+    await shutdown();
 
     await post("result", {
       token,
       durationMs: performance.now() - start,
       durationBreakdown,
+      importMeasurements,
       results: safeResults(results),
       partial: collected.hasOnly || cfg.hasGlobalOnly || Boolean(cfg.namePattern),
       ...(cfg.coverageProvider === "istanbul" ? { istanbulCoverage: runner.finishIstanbulCoverage() } : {}),
       ...(snapshot ? { snapshot } : {}),
     });
   } catch (error) {
+    try { await shutdown(); } catch (shutdownError) { console.error(shutdownError); }
     await post("result", {
       token,
       durationMs: performance.now() - start,
       durationBreakdown,
+      importMeasurements,
       error: safeError(error),
     });
   } finally {
