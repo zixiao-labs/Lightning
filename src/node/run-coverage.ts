@@ -1,9 +1,24 @@
 import path from "node:path";
 import { createIstanbulCoverageReport } from "../coverage/istanbul.ts";
 import type { FileResult, ResolvedLightningConfig } from "../types.ts";
+import type { Trace } from "../runtime/trace.ts";
 
-export async function reportRunCoverage(config: ResolvedLightningConfig, files: FileResult[], projectFiles: number) {
-  if (!config.coverage.enabled) return { complete: false };
+export async function reportRunCoverage(config: ResolvedLightningConfig, files: FileResult[], projectFiles: number, trace: Trace) {
+  if (!config.coverage.enabled) return { complete: false, failure: undefined };
+  const start = performance.now();
+  try {
+    return await trace.run("coverage", {
+      "test.project": config.projectName, "test.coverage.provider": config.coverage.provider,
+    }, () => generateCoverage(config, files, projectFiles));
+  } finally {
+    if (process.env.DEBUG?.split(/[,\s]+/).includes("lightning:coverage")) {
+      const elapsed = (performance.now() - start).toFixed(1);
+      console.error(`lightning:coverage ${config.coverage.provider} report (${files.length} files): ${elapsed}ms`);
+    }
+  }
+}
+
+async function generateCoverage(config: ResolvedLightningConfig, files: FileResult[], projectFiles: number) {
   const { thresholds: _thresholds, ...coverage } = config.coverage;
   const istanbul = coverage.provider === "istanbul";
   const expected = projectFiles * (config.browser.enabled ? config.browser.instances.length : 1);

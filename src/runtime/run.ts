@@ -9,8 +9,10 @@ import type { Hook, Suite, Test, TestAttempt, TestError, TestResult } from "../t
 import { createScopedExpect, finishTestAssertions, startTestAssertions } from "../expect/index.ts";
 import { withExecutionScope, supportsConcurrentScopes, type ExecutionScope } from "./context.ts";
 import { realSetTimeout, realClearTimeout } from "../utils/real-timers.ts";
+import { noTrace, type Trace } from "./trace.ts";
 
 export interface RunOptions {
+  trace?: Trace;
   createBenchmarkContext?: () => import("../bench/context.ts").BenchmarkContext;
   hasOnly: boolean;
   defaultTimeout: number;
@@ -320,15 +322,9 @@ async function runWithRetry(
   }
   const attempts: TestAttempt[] = [];
   for (let attempt = 0; ; attempt++) {
-    const result = await runAttempt(
-      test,
-      displayName,
-      opts,
-      beforeEach,
-      afterEach,
-      repeatIndex,
-      attempt,
-    );
+    const result = await (opts.trace ?? noTrace).run("test", {
+      "test.name": displayName, "test.retry": attempt, "test.repeat": repeatIndex - 1,
+    }, trace => runAttempt(test, displayName, opts, beforeEach, afterEach, repeatIndex, attempt, trace));
     const { error, ...metrics } = result;
     attempts.push(error ? { ...metrics, error: { message: error.message, ...(error.stack ? { stack: error.stack } : {}) } } : metrics);
     if (result.state === "pass" || attempt === retry) {
@@ -353,6 +349,7 @@ async function runAttempt(
   afterEach: Array<Hook["fn"]>,
   repeatIndex: number,
   attempt: number,
+  trace: Trace,
 ): Promise<Omit<TestAttempt, "error"> & { error?: TestError }> {
   const scope: ExecutionScope = { finished: [], failed: [], snapshotName: displayName, snapshotCounts: new Map() };
   scope.context = {
@@ -375,7 +372,7 @@ async function runAttempt(
     let failed = false;
     const capture = (err: unknown) => { if (!failed) error = err; failed = true; };
     const invoke = (fn: Hook["fn"], label: string) =>
-      withExecutionScope(scope, () => withTimeout(() => fn(scope.context!), timeout, label));
+      withExecutionScope(scope, () => withTimeout(() => trace.activate(() => fn(scope.context!)), timeout, label));
     const invokeHook = async (fn: Hook["fn"], label: string) => {
       const softCount = scope.assertionState?.softErrors.length ?? 0;
       try { return await invoke(fn, label); }
@@ -421,13 +418,15 @@ async function runAttempt(
     }
     try { await withExecutionScope(scope, () => opts.onTestEnd?.(displayName)); }
     catch (err) { capture(err); }
-    return {
+    const result = {
       state: failed ? "fail" : "pass",
       durationMs: performance.now() - start,
       startTime,
       retryIndex: attempt,
       repeatIndex: repeatIndex - 1,
       ...(failed ? { error: toError(error) } : {}),
-    };
+    } as const;
+    trace.result(result.state, result.error);
+    return result;
   });
 }

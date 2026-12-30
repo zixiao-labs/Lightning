@@ -51,7 +51,7 @@ test("a plain threaded run loads the server only in workers and skips unused too
       let coordinator;
       export function initialize(main) { coordinator = main; }
       export function resolve(id, context, next) {
-        if (id === "typescript" || id.startsWith("istanbul-") || id === "v8-to-istanbul" ||
+        if (id === "@opentelemetry/api" || id === "typescript" || id.startsWith("istanbul-") || id === "v8-to-istanbul" ||
             id === "tinybench" || (!coordinator && id === "tinyglobby") ||
             (coordinator && (id === "@nasti-toolchain/nasti" || id === "import-meta-resolve" || id.startsWith("rolldown")))) {
           throw new Error("Unexpected import in " + (coordinator ? "coordinator" : "worker") + ": " + id);
@@ -65,6 +65,215 @@ test("a plain threaded run loads the server only in workers and skips unused too
     path.join(root, "bin/lightning.mjs"), "run", "--root", dir, "--reporter=json",
   ]);
   assert.equal(JSON.parse(stdout).summary.passedTests, 1);
+});
+
+test("profiling reports measured imports per project without polluting JSON or including test-time imports", async t => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: {
+      projects: [{ test: { name: "unit", dir: "unit" } }],
+      experimental: { importDurations: { print: true, limit: 3 } },
+    } }),
+    "ignored.test.ts": broken,
+    "unit/helper.ts": "await new Promise(r => setTimeout(r, 20)); export const value = 1;",
+    "unit/index.ts": 'export { value } from "./helper";',
+    "unit/dynamic.ts": "export const value = 2;",
+    "unit/example.test.ts": `
+      import { test, expect } from "vitest";
+      import { value } from "./index";
+      test("loaded", async () => {
+        expect(value).toBe(1);
+        expect((await import("./dynamic")).value).toBe(2);
+      });`,
+  });
+  const result = await cli(dir, ["--profile", "--reporter=json"]);
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  const { summary, files } = JSON.parse(result.stdout);
+  assert.equal(summary.totalFiles, 1);
+  assert.ok(summary.durationBreakdown.workerMs > 0);
+  assert.equal(summary.durationBreakdown.workerMs, files[0].durationBreakdown.workerMs);
+  const timings = Object.fromEntries(files[0].importDurations.map(row => [path.basename(row.id), row]));
+  assert.deepEqual(Object.keys(timings).sort(), ["example.test.ts", "helper.ts", "index.ts"]);
+  assert.ok(timings["helper.ts"].selfMs >= 10);
+  assert.ok(timings["index.ts"].totalMs >= timings["helper.ts"].selfMs);
+  assert.ok(timings["example.test.ts"].transformMs > 0);
+  const text = await cli(dir, ["--diagnostics", "--experimental.importDurations.print", "example"]);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /\[unit\]\s+Phase share.*%/);
+  assert.match(text.stdout, /Import Duration Breakdown \(Top 3\)[\s\S]*Self\s+Total\s+Transform[\s\S]*helper.ts/);
+  const disabled = await cli(dir, ["--no-profile", "--reporter=json"]);
+  assert.equal(JSON.parse(disabled.stdout).files[0].importDurations, undefined);
+});
+
+test("isolate: false shares the runner without leaking import timings across files", async t => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": config({ test: { isolate: false, experimental: { importDurations: true } } }),
+    "shared.ts": "export const value = 1;",
+    "a.test.ts": `import "./shared"; ${simple}`,
+    "b.test.ts": `import "./shared"; ${simple}`,
+  });
+  const result = await cli(dir, ["--reporter=json"]);
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  const { files, summary } = JSON.parse(result.stdout);
+  assert.equal(summary.passedTests, 2);
+  assert.equal(summary.durationBreakdown.workerMs, undefined);
+  assert.deepEqual(files[0].importDurations.map(row => path.basename(row.id)).sort(), ["a.test.ts", "shared.ts"]);
+  assert.deepEqual(files[1].importDurations.map(row => path.basename(row.id)), ["b.test.ts"]);
+  const isolated = await cli(dir, ["--isolate", "--reporter=json"]);
+  assert.ok(JSON.parse(isolated.stdout).summary.durationBreakdown.workerMs > 0);
+});
+
+test("invalid profiling options fail explicitly and V8 coverage can be timed without probes", async t => {
+  const dir = await fixture(t, {
+    "a.test.ts": simple,
+    "lightning.config.mjs": config({ test: { coverage: { reporter: ["json"] } } }),
+  });
+  const failed = await cli(dir, ["--profile", "--coverage"]);
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /profiling separately from V8 coverage/);
+  const result = await exec(process.execPath, [
+    path.join(root, "bin/lightning.mjs"), "run", "--root", dir, "--diagnostics", "--coverage", "--reporter=json",
+  ], { env: { ...process.env, DEBUG: "lightning:coverage" }, timeout: 15000 });
+  assert.equal(JSON.parse(result.stdout).summary.passedTests, 1);
+  assert.match(result.stderr, /lightning:coverage v8 report \(1 files\): [\d.]+ms/);
+  for (const [options, pattern] of [
+    [{ experimental: { importDurations: { limit: -1 } } }, /importDurations.limit/],
+    [{ experimental: { openTelemetry: { enabled: "false" } } }, /openTelemetry.enabled/],
+    [{ execArgv: "--cpu-prof" }, /execArgv/],
+    [{ fileParallelism: "false" }, /fileParallelism/],
+  ]) {
+    await writeFile(path.join(dir, "lightning.config.mjs"), config({ test: options }));
+    assert.match((await cli(dir)).stderr, pattern);
+  }
+});
+
+for (const pool of ["threads", "forks"]) {
+  test(`${pool}: serial workers stay isolated and write real CPU and heap profiles`, async t => {
+    const spec = `
+      import { test, expect } from "vitest";
+      import { writeFileSync, unlinkSync } from "node:fs";
+      test("serial", async () => {
+        expect(globalThis.previousFile).toBeUndefined();
+        globalThis.previousFile = true;
+        const lock = new URL("./running", import.meta.url);
+        writeFileSync(lock, "", { flag: "wx" });
+        await new Promise(r => setTimeout(r, 40));
+        unlinkSync(lock);
+      });`;
+    const dir = await fixture(t, {
+      "ignored.test.ts": broken, "specs/a.test.ts": spec, "specs/b.test.ts": spec,
+    });
+    await writeFile(path.join(dir, "lightning.config.mjs"), config({ test: {
+      pool, maxWorkers: 2, fileParallelism: pool === "threads",
+      execArgv: ["--cpu-prof", `--cpu-prof-dir=${dir}`, "--heap-prof", `--heap-prof-dir=${dir}`],
+    } }));
+    const result = await cli(dir, ["--dir", "specs", ...(pool === "threads" ? ["--no-file-parallelism"] : [])]);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    for (const suffix of [".cpuprofile", ".heapprofile"]) {
+      const profiles = (await readdir(dir)).filter(name => name.endsWith(suffix));
+      assert.equal(profiles.length, 2);
+      for (const name of profiles) assert.ok(JSON.parse(await readFile(path.join(dir, name), "utf8")));
+    }
+  });
+}
+
+const telemetrySdk = `
+  import { appendFile } from "node:fs/promises";
+  import { NodeTracerProvider, SimpleSpanProcessor, InMemorySpanExporter } from "@opentelemetry/sdk-trace-node";
+  const exporter = new InMemorySpanExporter();
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  provider.register();
+  export default { async shutdown() {
+    const spans = exporter.getFinishedSpans().map(s => ({
+      name: s.name, id: s.spanContext().spanId, trace: s.spanContext().traceId,
+      parent: s.parentSpanContext?.spanId, state: s.spanContext().traceState?.serialize(),
+      attributes: s.attributes, status: s.status, events: s.events.map(e => e.name),
+    }));
+    await provider.shutdown();
+    await new Promise(r => setTimeout(r, 15));
+    await appendFile(new URL("./spans.jsonl", import.meta.url), JSON.stringify(spans) + "\\n");
+  } };`;
+const telemetryConfig = config({ test: { experimental: { openTelemetry: { enabled: true, sdkPath: "./otel.mjs" } } } });
+const readSpans = async dir => (await readFile(path.join(dir, "spans.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+
+for (const pool of ["threads", "forks", "inline"]) {
+  test(`${pool}: OpenTelemetry propagates CI context through retries and concurrent tests and drains every SDK`, async t => {
+    const dir = await fixture(t, {
+      "lightning.config.mjs": telemetryConfig,
+      "otel.mjs": telemetrySdk,
+      "sample.test.ts": `
+        import { test } from "vitest";
+        import { trace } from "@opentelemetry/api";
+        const tracer = trace.getTracer("example");
+        for (const name of ["one", "two"]) test.concurrent(name, async () => {
+          await new Promise(r => setTimeout(r, 5));
+          tracer.startSpan(name).end();
+        });
+        let count = 0;
+        test("retry", { retry: 1 }, () => { if (!count++) throw new Error("first failure"); });`,
+    });
+    const traceId = "0123456789abcdef0123456789abcdef";
+    const parent = "1122334455667788";
+    await exec(process.execPath, [path.join(root, "bin/lightning.mjs"), "run", "--root", dir, "--pool", pool], {
+      env: { ...process.env, TRACEPARENT: `00-${traceId}-${parent}-01`, TRACESTATE: "ci=active" },
+      timeout: 15000,
+    });
+    const batches = await readSpans(dir);
+    assert.equal(batches.length, pool === "inline" ? 1 : 2);
+    const spans = batches.flat();
+    const find = name => spans.find(span => span.name === name);
+    assert.ok(spans.every(s => s.trace === traceId && s.state === "ci=active"));
+    assert.equal(find("lightning.run").parent, parent);
+    assert.equal(find("lightning.run").attributes["test.result"], "pass");
+    assert.equal(find("lightning.file").parent, (find("lightning.worker") ?? find("lightning.run")).id);
+    assert.equal(find("lightning.import").parent, find("lightning.file").id);
+    for (const name of ["one", "two"]) {
+      const attempt = spans.find(s => s.id === find(name).parent);
+      assert.equal(attempt.attributes["test.name"], name);
+      assert.equal(attempt.parent, find("lightning.tests").id);
+    }
+    const retries = spans.filter(s => s.attributes["test.name"] === "retry");
+    assert.deepEqual(retries.map(s => s.attributes["test.retry"]), [0, 1]);
+    assert.deepEqual(retries.map(s => s.attributes["test.result"]), ["fail", "pass"]);
+    assert.equal(retries[0].status.code, 2);
+    assert.ok(retries[0].events.includes("exception"));
+  });
+}
+
+test("OpenTelemetry reports import failures and validates opt-in SDK configuration", async t => {
+  const dir = await fixture(t, {
+    "bad.test.ts": 'throw new Error("broken import");',
+    "otel.mjs": telemetrySdk,
+  });
+  const missing = await cli(dir, ["--open-telemetry"]);
+  assert.match(missing.stderr, /openTelemetry.sdkPath/);
+  await writeFile(path.join(dir, "lightning.config.mjs"), telemetryConfig);
+  const failed = await cli(dir);
+  assert.equal(failed.code, 1);
+  const spans = (await readSpans(dir)).flat();
+  for (const name of ["lightning.import", "lightning.file", "lightning.run"]) {
+    assert.equal(spans.find(s => s.name === name).status.code, 2);
+  }
+  await writeFile(path.join(dir, "otel.mjs"), "export default {};");
+  assert.match((await cli(dir)).stderr, /shutdown/);
+  assert.match((await cli(dir, ["--no-open-telemetry"])).stdout, /broken import/);
+});
+
+test("watch keeps one SDK for multiple traced runs and shuts down on SIGTERM", { timeout: 20000 }, async t => {
+  const dir = await fixture(t, {
+    "lightning.config.mjs": telemetryConfig, "otel.mjs": telemetrySdk, "sample.test.ts": simple,
+  });
+  const watcher = startWatch(t, dir, ["--profile"]);
+  await watcher.waitFor(out => out.includes("Watch ready"));
+  await writeFile(path.join(dir, "sample.test.ts"), simple.replace("works", "updated"));
+  await watcher.waitFor(out => out.includes("updated") && (out.match(/Watch ready/g) ?? []).length >= 2);
+  watcher.child.kill("SIGTERM");
+  assert.equal((await watcher.exited)[0], 0, watcher.output());
+  const batches = await readSpans(dir);
+  assert.equal(batches.length, 1);
+  const runs = batches[0].filter(s => s.name === "lightning.run");
+  assert.ok(runs.length >= 2);
+  assert.ok(runs.every(s => s.attributes["test.watch"]));
+  assert.ok(batches[0].some(s => s.attributes["test.name"] === "updated"));
 });
 
 test("isolated workers evaluate the same TS config bundle, refreshed on the next run", async (t) => {

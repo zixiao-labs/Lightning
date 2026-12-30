@@ -1,6 +1,23 @@
 import { expect, test } from "@lightning-js/lightning";
 import { createDefaultReporter, printSummary } from "../src/reporters/default.ts";
 import { createRunSummary } from "../src/reporters/summary.ts";
+import { formatPerformance } from "../src/reporters/performance.ts";
+
+test("diagnostics use tracked work, not wall time, and respect an explicit isolation choice", () => {
+  const config = { root: "/project", experimental: {
+    diagnostics: true, suggestSharedRunner: true,
+  } };
+  const files = ["a", "b"].map(name => ({
+    filepath: `/project/${name}.test.ts`, results: [], durationMs: 10,
+    durationBreakdown: { transformMs: 0, setupMs: 0, importMs: 10, testsMs: 0, environmentMs: 0, workerMs: 90 },
+  }));
+  expect(createRunSummary(files, 100).durationBreakdown?.workerMs).toBe(180);
+  expect(formatPerformance(config, files)).toContain("worker 90%, import 10%");
+  expect(formatPerformance(config, files)).toContain("--no-isolate");
+  config.experimental.suggestSharedRunner = false;
+  expect(formatPerformance(config, files)).not.toContain("--no-isolate");
+  expect(formatPerformance(config, [])).toBe("");
+});
 
 test("prints Vitest-style phase timings in the duration summary", () => {
   const summary = createRunSummary(

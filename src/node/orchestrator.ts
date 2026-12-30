@@ -17,6 +17,8 @@ import { createRunSummary, fileFailed } from "../reporters/summary.ts";
 import { runFilesInPool, type RunPoolOptions } from "./pool.ts";
 import { applyShard } from "./sharding.ts";
 import { detectGlobalOnly } from "./only.ts";
+import { withTelemetry } from "./telemetry.ts";
+import type { Trace } from "../runtime/trace.ts";
 import type { BenchmarkBaseline } from "../bench/runner.ts";
 
 export interface RunResult {
@@ -39,7 +41,7 @@ async function runSingleConfig(
     typeResults = await runTypechecks(typeFiles, config, config.typecheck);
     for (const file of typeResults) await onFileDone(file);
   }
-  const { failure } = await reportRunCoverage(config, fileResults, projectFiles);
+  const { failure } = await reportRunCoverage(config, fileResults, projectFiles, plan.trace);
   fileResults.push(...typeResults);
   if (failure) {
     fileResults.push(failure);
@@ -54,11 +56,21 @@ export async function runTests(
   fileFilters: string[] = [],
   workspace?: Awaited<ReturnType<typeof resolveWorkspace>>,
 ): Promise<RunResult> {
-  const { entries, rootConfig } = workspace ?? await resolveWorkspace(overrides);
+  const resolved = workspace ?? await resolveWorkspace(overrides);
+  return withTelemetry(resolved.rootConfig.experimental.openTelemetry?.sdkPath, telemetry =>
+    telemetry.run("run", { "test.watch": false }, trace => runWorkspace(resolved, overrides, fileFilters, trace)));
+}
+
+async function runWorkspace(
+  { entries, rootConfig }: Awaited<ReturnType<typeof resolveWorkspace>>,
+  overrides: ConfigOverrides,
+  fileFilters: string[],
+  trace: Trace,
+): Promise<RunResult> {
   if (rootConfig.ui && (!overrides.lastFailed || overrides.ui === true)) {
     throw new Error("Test UI requires watch mode. Use lightning --ui or lightning watch --ui.");
   }
-  const reporter = await createReporterManager(rootConfig);
+  const reporter = await createReporterManager(rootConfig, entries.map(entry => entry.config));
   const history = await loadFailureHistory(rootConfig.root).catch((error) => {
     if (overrides.lastFailed) throw error;
     console.warn(`[lightning] ${error.message}; continuing without failure history.`);
@@ -86,11 +98,12 @@ export async function runTests(
   const files: FileResult[] = [];
   const onFileDone = (file: FileResult) => reporter.onFileDone(file);
   for (const plan of plans) {
-    const results = await runSingleConfig({ ...plan, hasGlobalOnly, onFileDone });
+    const results = await runSingleConfig({ ...plan, hasGlobalOnly, onFileDone, trace });
     history?.record(plan.config, results, new Set([...plan.files, ...plan.typeFiles]));
     files.push(...results);
   }
   const summary = createRunSummary(files, performance.now() - start);
+  trace.summary(summary);
   await history?.save();
   await reporter.onFinished(files, summary);
   return { summary, files };

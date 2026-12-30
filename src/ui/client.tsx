@@ -193,6 +193,18 @@ function FileDetails({ file, rerun, disabled }: { file: FileView; rerun(): void;
             <div key={phase}><dt>{phase.slice(0, -2)}</dt><dd>{milliseconds(value)}</dd></div>
           ))}
         </dl>
+        {file.importDurations && file.importDurations.length > 0 && <div className="module-timings">
+          <table>
+            <caption>Slowest imports (ms)</caption>
+            <thead><tr><th>Module</th><th>Self</th><th>Total</th><th>Transform</th></tr></thead>
+            <tbody>{file.importDurations.map(row => (
+              <tr key={row.id}>
+                <th scope="row"><code>{row.id}</code></th>
+                <td>{row.selfMs.toFixed(2)}</td><td>{row.totalMs.toFixed(2)}</td><td>{row.transformMs.toFixed(2)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>}
       </Disclosure>}
     </section>
   );

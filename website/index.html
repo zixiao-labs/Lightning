@@ -54,6 +54,15 @@ export default defineConfig({
       <p>Use <code>--project unit</code> to filter. Inline, path/glob and nested
         projects inherit defaults; <code>extends: false</code> opts out.
         Reporters aggregate once across projects per run.</p>
+      <h3>Test performance and OpenTelemetry</h3>
+      <pre><code>pnpm exec lightning run --profile
+pnpm exec lightning --ui --profile
+pnpm exec lightning run --dir tests --no-file-parallelism</code></pre>
+      <p>Compare phase shares per project and inspect slow imports under Timing breakdown.
+        Serial execution preserves isolation. For distributed traces, set
+        <code>test.experimental.openTelemetry</code> to
+        <code>{ enabled: true, sdkPath: "./otel.mjs" }</code>. Start and default-export
+        your SDK in that module. Tracing is off by default.</p>
       <h3>Coverage, reports and type tests</h3>
       <pre><code>pnpm exec lightning run --coverage --coverage-provider istanbul
 pnpm exec lightning run --reporter junit --output-file artifacts/junit.xml
@@ -107,6 +116,15 @@ pnpm exec lightning bench</code></pre>
         <li>使用 globals 时，编辑器类型来自
           <code>@lightning-js/lightning/globals</code>。</li>
       </ul>
+      <h3>测试性能与 OpenTelemetry</h3>
+      <pre><code>pnpm exec lightning run --profile
+pnpm exec lightning --ui --profile
+pnpm exec lightning run --dir tests --no-file-parallelism</code></pre>
+      <p>按项目查看各阶段耗时占比，在 Test UI 的 Timing breakdown 中定位慢导入。
+        串行执行文件仍保留隔离。分布式追踪默认关闭，在根配置中设置
+        <code>test.experimental.openTelemetry</code> 为
+        <code>{ enabled: true, sdkPath: "./otel.mjs" }</code>，并在该模块中启动 SDK，
+        以默认导出提供带有 <code>shutdown()</code> 的实例。</p>
       <h3>运行时与验收</h3>
       <ul>
         <li>支持选项式 test、for/条件 API、预期失败、结束/失败清理回调、

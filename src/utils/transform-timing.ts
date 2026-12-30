@@ -1,11 +1,12 @@
 import { NastiEnvironment, type DevServer } from "@nasti-toolchain/nasti";
+import type { ImportDuration } from "../types.ts";
 
 interface TransformTiming {
   durationMs: number;
+  modules?: Map<string, number>;
 }
 
 const timings = new WeakMap<NastiEnvironment, TransformTiming>();
-const instrumented = new WeakSet<NastiEnvironment>();
 
 /**
  * Track Nasti's plugin transform pipeline for one environment. SSR module
@@ -20,20 +21,26 @@ export async function prepareTransformTiming(
   if (!(environment instanceof NastiEnvironment)) return;
   await environment.init();
   const container = environment.pluginContainer;
-  if (!container || instrumented.has(environment)) return;
+  if (!container || timings.has(environment)) return;
 
-  const timing = { durationMs: 0 };
+  const timing: TransformTiming = { durationMs: 0 };
+  let active = 0;
+  let started = 0;
   const transform = container.transform.bind(container);
-  container.transform = async (code, id) => {
+  container.transform = async (code, id, ...rest) => {
     const start = performance.now();
+    if (active++ === 0) started = start;
     try {
-      return await transform(code, id);
+      return await transform(code, id, ...rest);
     } finally {
-      timing.durationMs += performance.now() - start;
+      const end = performance.now();
+      // A batch of parallel imports blocks the phase for the union of the
+      // intervals, but each module still has its own transform duration.
+      if (--active === 0) timing.durationMs += end - started;
+      timing.modules?.set(id, (timing.modules.get(id) ?? 0) + (end - start));
     }
   };
   timings.set(environment, timing);
-  instrumented.add(environment);
 }
 
 export function getTransformDuration(
@@ -44,4 +51,32 @@ export function getTransformDuration(
   return environment instanceof NastiEnvironment
     ? timings.get(environment)?.durationMs ?? 0
     : 0;
+}
+
+export function profileImports(server: DevServer, name: string) {
+  const environment = server.environments[name];
+  const timing = environment instanceof NastiEnvironment ? timings.get(environment) : undefined;
+  const transforms = new Map<string, number>();
+  if (timing) timing.modules = transforms;
+  return (measurements: [string, number][]): ImportDuration[] => {
+    if (timing) delete timing.modules;
+    const self = new Map(measurements);
+    const graph = server.devtools.getSnapshot().find(env => env.name === name);
+    const edges = new Map(graph?.modules.map(mod => [mod.id, mod.imports]));
+    // Count a shared dependency only once per entry, including for cyclic graphs.
+    // A browser server also sees SDK and test-time requests. Only include
+    // modules that the page actually evaluated during collection.
+    const ids = name === "client" ? self.keys() : new Set([...self.keys(), ...transforms.keys()]);
+    return [...ids].map(id => {
+      let totalMs = 0;
+      const reachable = new Set([id]);
+      for (const dependency of reachable) {
+        totalMs += self.get(dependency) ?? 0;
+        for (const child of edges.get(dependency) ?? []) {
+          if (self.has(child)) reachable.add(child);
+        }
+      }
+      return { id, selfMs: self.get(id) ?? 0, totalMs, transformMs: transforms.get(id) ?? 0 };
+    });
+  };
 }

@@ -78,6 +78,176 @@ selected project path. Keep project names and inline project order consistent
 across processes. Put shared setup in a common parent, not a sibling's module
 side effects.
 
+## Test performance
+
+```sh
+pnpm exec lightning run --diagnostics
+pnpm exec lightning run --profile
+pnpm exec lightning run --experimental.importDurations.print
+pnpm exec lightning --ui --profile
+```
+
+Start with `Duration`. Wall time and the sum of phase times differ because
+files can run in parallel. `--diagnostics` shows each phase as a percentage of
+the project's tracked work, with a hint when one phase accounts for at least half.
+`--profile` also instruments imports. The default, verbose and dot reporters
+print the table; the JSON reporter and `lightning()` expose `file.importDurations`
+and the usual `durationBreakdown` without adding text to the JSON stream.
+
+```ts
+import { defineConfig } from "@lightning-js/lightning/config";
+
+export default defineConfig({
+  test: {
+    dir: "tests",
+    experimental: {
+      diagnostics: true,
+      importDurations: { print: true, limit: 10 },
+    },
+  },
+});
+```
+
+`importDurations: true` collects data without printing. `--import-durations`
+enables collection and printing. In the Test UI, expand **Timing breakdown** for
+the slowest imports in the selected file. The table ranks by **Total**:
+
+- **Self** measures top-level JS/TS module body evaluation, including top-level
+  awaits, during collection. Imports made later in test cases are excluded.
+- **Total** adds evaluation times of measured dependencies reachable through
+  Nasti's graph, counting each once per module. Rows overlap; do not sum them.
+  Native dependencies externalized to Node are included in overall import time,
+  not individually instrumented. Cached bodies that don't run again cost nothing.
+- **Transform** measures the Nasti plugin pipeline separately. In Node, transform
+  waits are deducted from import and test time. In browsers, dev server work can
+  overlap page timings.
+
+Use the phase that dominates to choose what to compare:
+
+| Phase | What to try |
+| --- | --- |
+| Worker | Isolated Node workers pay startup and server creation per file. Compare `--pool threads` and `--pool forks`. Try `--no-isolate` only when files can share imported state. |
+| Environment | Keep non-DOM tests on `node`. Use a separate project or a file-level environment directive for DOM tests. |
+| Transform / import | Check re-export barrels and expensive top-level work. Import a narrower entry point. Watch reruns can reuse evaluated modules. |
+| Setup / tests | Inspect coverage setup, hooks and slow test callbacks. Compare profiles with and without tracing. |
+
+`test.dir` or `--dir` changes the base for discovery globs, not the project
+root. `test.fileParallelism: false` or `--no-file-parallelism` limits Node
+execution to one file at a time, even with a larger `maxWorkers`. It does not
+turn off isolation or `test.concurrent`. For larger suites, split files across
+CI jobs with `--shard 1/4` through `--shard 4/4`.
+
+To capture actual Node CPU and heap profiles for each isolated worker, create
+`test-results/profiles` in the working directory first, then set:
+
+```ts
+export default {
+  test: {
+    fileParallelism: false,
+    execArgv: [
+      "--cpu-prof", "--cpu-prof-dir=test-results/profiles",
+      "--heap-prof", "--heap-prof-dir=test-results/profiles",
+    ],
+  },
+};
+```
+
+`execArgv` replaces inherited Node flags for threads and forks. `--prof`
+requires forks. For the coordinator, inline tests and watch mode, run Node
+directly: `node --cpu-prof ./node_modules/@lightning-js/lightning/bin/lightning.mjs run`.
+Inspect `.cpuprofile` and `.heapprofile` in DevTools. Profiles can contain
+source and local paths; keep them private and remeasure without profiling.
+
+For coverage reporting time use `DEBUG=lightning:coverage lightning run --coverage`.
+Run import profiling separately from V8 coverage: the probes change the source
+that V8 measures. Phase-only diagnostics work with both coverage providers.
+
+## OpenTelemetry
+
+Tracing is opt-in. Install the API and an SDK in the workspace. This example
+uses a local console exporter, so it doesn't need a collector:
+
+```sh
+pnpm add -D @opentelemetry/api@1.9.1 @opentelemetry/sdk-trace-node@2
+```
+
+```js
+// otel.mjs
+import {
+  ConsoleSpanExporter, NodeTracerProvider, SimpleSpanProcessor,
+} from "@opentelemetry/sdk-trace-node";
+
+const provider = new NodeTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(new ConsoleSpanExporter())],
+});
+provider.register();
+export default provider;
+```
+
+```ts
+// lightning.config.ts
+import { defineConfig } from "@lightning-js/lightning/config";
+
+export default defineConfig({
+  test: {
+    experimental: {
+      openTelemetry: { enabled: true, sdkPath: "./otel.mjs" },
+    },
+  },
+});
+```
+
+Configure the SDK once at the workspace root. `--open-telemetry` and
+`--no-open-telemetry` override `enabled` without changing the configured path.
+Node imports `sdkPath` relative to the workspace root without Nasti transforms.
+The module must start or register the SDK itself and default-export an object
+with `shutdown()`. Lightning waits for shutdown in the coordinator and each
+isolated worker; watch keeps the coordinator SDK until the session closes.
+Use a non-console exporter or `--output-file` when consuming JSON reports.
+
+The `lightning.run` span connects worker, file, phase and individual test
+attempt spans. Retries and repeats have zero-based `test.retry` and `test.repeat`
+attributes. Failed attempts record exceptions even when a retry passes.
+With a W3C propagator, `TRACEPARENT` and `TRACESTATE` link the run to CI.
+Custom spans in Node tests inherit the current attempt:
+
+```ts
+import { trace } from "@opentelemetry/api";
+import { test } from "@lightning-js/lightning";
+
+test("decodes a response", async () => {
+  const span = trace.getTracer("app").startSpan("response.decode");
+  try {
+    await new Response('{"ok":true}').json();
+  } finally {
+    span.end();
+  }
+});
+```
+
+Browser Mode traces Node orchestration by default when enabled. For page spans,
+install `@opentelemetry/sdk-trace-web@2` and add `browserSdkPath: "./otel-web.js"`
+alongside `sdkPath`. Use a browser-safe module under each browser project's root:
+
+```js
+// otel-web.js
+import {
+  ConsoleSpanExporter, SimpleSpanProcessor, WebTracerProvider,
+} from "@opentelemetry/sdk-trace-web";
+
+const provider = new WebTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(new ConsoleSpanExporter())],
+});
+provider.register();
+export default provider;
+```
+
+The page receives only trace context, not the Node SDK. Browser SDKs using a
+stack context manager may lose custom span context after an `await`. Restore
+fake timers before export. Traces may include file names, test names, exception
+messages and stacks; choose exporters accordingly. Never put secrets in a
+browser SDK module. Playwright `traceView` archives are independent of OpenTelemetry.
+
 ## Watch latency
 
 Set `test.watchDebounce` in the root config to change how long Lightning waits

@@ -1,4 +1,4 @@
-import type { DurationBreakdown, RunSummary, TaskState, TestAttempt, TestError, TestResult } from "../types.ts";
+import type { DurationBreakdown, ImportDuration, RunSummary, TaskState, TestAttempt, TestError, TestResult } from "../types.ts";
 
 type ErrorInfo = Pick<TestError, "message" | "stack">;
 type Attempt = Omit<TestAttempt, "error"> & { error?: ErrorInfo };
@@ -12,6 +12,7 @@ export interface FileView {
   state: TaskState | "queued";
   durationMs: number;
   durationBreakdown?: DurationBreakdown;
+  importDurations?: ImportDuration[];
   errors: ErrorInfo[];
   tests: TestView[];
   trace?: string;

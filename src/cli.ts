@@ -33,6 +33,12 @@ function readVersion(): string {
 
 interface CliFlags {
   root?: string;
+  dir?: string;
+  profile?: boolean;
+  diagnostics?: boolean;
+  importDurations?: boolean;
+  openTelemetry?: boolean;
+  fileParallelism?: boolean;
   config?: string;
   testNamePattern?: string;
   globals?: boolean;
@@ -104,6 +110,13 @@ function parseShard(value: string | undefined): ConfigOverrides["shard"] {
 function toOverrides(flags: CliFlags): ConfigOverrides {
   const o: ConfigOverrides = {};
   if (flags.root !== undefined) o.root = flags.root;
+  if (flags.dir !== undefined) o.dir = flags.dir;
+  if (flags.fileParallelism !== undefined) o.fileParallelism = flags.fileParallelism;
+  const diagnostics = flags.diagnostics ?? flags.profile;
+  const importDurations = flags.importDurations ?? flags.profile;
+  if (diagnostics !== undefined) o.diagnostics = diagnostics;
+  if (importDurations !== undefined) o.importDurations = importDurations;
+  if (flags.openTelemetry !== undefined) o.openTelemetry = flags.openTelemetry;
   if (flags.config !== undefined) o.config = flags.config;
   if (flags.testNamePattern !== undefined)
     o.testNamePattern = flags.testNamePattern;
@@ -190,6 +203,7 @@ const cli = cac("lightning");
 function withBaseFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return cmd
     .option("-r, --root <path>", "Project root directory")
+    .option("--dir <path>", "Test discovery directory relative to the project root")
     .option("-c, --config <path>", "Path to a config file")
     .option(
       "-t, --testNamePattern <pattern>",
@@ -206,8 +220,7 @@ function withBaseFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
       "--maxWorkers <number>",
       "Maximum number of test files running at once",
     )
-    .option("--isolate", "Run each test file in an isolated worker")
-    .option("--no-isolate", "Disable file-level worker isolation")
+    .option("--isolate", "Use isolated workers; --no-isolate shares an inline runner")
     .option("--environment <name>", "Test environment: node, jsdom, happy-dom, or edge-runtime")
     .option("--retry <number>", "Retry failing tests this many times")
     .option("--repeats <number>", "Repeat each test this many times")
@@ -218,6 +231,11 @@ function withBaseFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
 
 function withRunOnlyFlags<T extends ReturnType<typeof cli.command>>(cmd: T): T {
   return cmd
+    .option("--file-parallelism", "Use --no-file-parallelism to serialize files without sharing state")
+    .option("--profile", "Show performance diagnostics and the slowest module imports")
+    .option("--diagnostics", "Show phase percentages and performance hints")
+    .option("--import-durations", "Print module import durations")
+    .option("--open-telemetry", "Enable tracing with experimental.openTelemetry.sdkPath")
     .option("--browser", "Run tests in a real browser (Playwright)")
     .option("--last-failed", "Run only files that failed in their most recent one-shot run")
     .option("--browser-name <name>", "Browser(s) to run in: chromium, firefox, webkit (comma-separated)")
@@ -276,11 +294,18 @@ cli.version(readVersion());
 // CAC canonicalizes declared option names before parsing, but not the argv
 // keys it uses to recognize booleans. Normalize only flag names, not their
 // values, so `--last-failed spec.ts` retains `spec.ts` as a positional filter.
+const experimentalFlags = new Map([
+  ["experimental.importDurations.print", "importDurations"],
+  ["experimental.diagnostics", "diagnostics"],
+  ["experimental.openTelemetry.enabled", "openTelemetry"],
+]);
 let optionsEnded = false;
 cli.parse(process.argv.map((arg, index) => {
   if (index < 2) return arg;
   if (arg === "--") optionsEnded = true;
   if (optionsEnded) return arg;
-  return arg.replace(/^(--(?:no-)?)([^.=]+)/, (_match, prefix: string, name: string) =>
-    prefix + name.replace(/-([a-z])/g, (_dash, letter: string) => letter.toUpperCase()));
+  return arg.replace(/^(--(?:no-)?)([^=]+)/, (_match, prefix: string, name: string) => {
+    const key = name.replace(/-([a-z])/g, (_dash, letter: string) => letter.toUpperCase());
+    return prefix + (experimentalFlags.get(key) ?? key);
+  });
 }));

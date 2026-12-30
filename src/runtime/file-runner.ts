@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { createServer } from "@nasti-toolchain/nasti";
-import type { DurationBreakdown, FileResult, ResolvedLightningConfig, TestError, TestResult } from "../types.ts";
+import type { DurationBreakdown, FileResult, ResolvedLightningConfig, TestError } from "../types.ts";
 import { finishCollection, startCollection } from "./collect.ts";
 import { runSuiteTree } from "./run.ts";
 import { installGlobals } from "./globals.ts";
@@ -16,7 +16,9 @@ import type { V8CoverageScript } from "../types.ts";
 import { captureUnhandledErrors, unhandledErrorResults } from "./unhandled.ts";
 import { enrichCoverage } from "../node/test-server.ts";
 import { startIstanbulCoverage, finishIstanbulCoverage } from "../coverage/istanbul-core.ts";
-import { getTransformDuration, prepareTransformTiming } from "../utils/transform-timing.ts";
+import { getTransformDuration, prepareTransformTiming, profileImports } from "../utils/transform-timing.ts";
+import { startImportTiming } from "./import-timing.ts";
+import type { Trace } from "./trace.ts";
 
 type DevServer = Awaited<ReturnType<typeof createServer>>;
 
@@ -34,10 +36,18 @@ export interface RunTestFileOptions {
   file: string;
   server: DevServer;
   hasGlobalOnly: boolean;
+  trace: Trace;
 }
 
-export async function runTestFile(options: RunTestFileOptions): Promise<FileResult> {
-  const { config, file, server, hasGlobalOnly } = options;
+export function runTestFile(options: RunTestFileOptions): Promise<FileResult> {
+  const { config, file } = options;
+  return options.trace.file({
+    "test.file": path.relative(config.root, file),
+    "test.project": config.projectName,
+  }, trace => executeFile(options, trace));
+}
+
+async function executeFile({ config, file, server, hasGlobalOnly }: RunTestFileOptions, trace: Trace): Promise<FileResult> {
   const start = performance.now();
   const durationBreakdown: DurationBreakdown = {
     transformMs: 0,
@@ -52,6 +62,22 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
   let restoreGlobals: (() => void) | undefined;
   const unhandled = captureUnhandledErrors();
   let result: FileResult;
+  let importDurations: FileResult["importDurations"];
+
+  async function phase<T>(name: "environment" | "setup" | "import" | "tests", work: (scope: Trace) => Promise<T>) {
+    const transforms = getTransformDuration(server, "ssr");
+    const from = performance.now();
+    try {
+      return await trace.run(name, {}, work);
+    } finally {
+      const elapsed = performance.now() - from;
+      // Transforms happen inside module loading (including dynamic imports
+      // during tests). Don't count their wait a second time in the phase share.
+      const transformed = getTransformDuration(server, "ssr") - transforms;
+      durationBreakdown.transformMs += transformed;
+      durationBreakdown[`${name}Ms`] += Math.max(0, elapsed - transformed);
+    }
+  }
 
   async function stopCoverage(): Promise<V8CoverageScript[] | undefined> {
     if (!coverage) return undefined;
@@ -61,14 +87,8 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
   }
 
   try {
-    const environmentStart = performance.now();
-    try {
-      env = await setupEnvironment(environment);
-    } finally {
-      durationBreakdown.environmentMs += performance.now() - environmentStart;
-    }
-    const setupStart = performance.now();
-    try {
+    env = await phase("environment", () => setupEnvironment(environment));
+    await phase("setup", async () => {
       if (config.coverage.enabled && config.coverage.provider === "istanbul") startIstanbulCoverage();
       if (config.coverage.enabled && config.coverage.provider === "v8") {
         coverage = new CoverageSession(config.root);
@@ -84,23 +104,18 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
       });
 
       await prepareTransformTiming(server, "ssr");
-    } finally {
-      durationBreakdown.setupMs += performance.now() - setupStart;
-    }
-    const transformStart = getTransformDuration(server, "ssr");
-    const importStart = performance.now();
+    });
+    const profile = config.experimental.importDurations && profileImports(server, "ssr");
+    const finish = profile && startImportTiming();
     try {
-      await server.ssrLoadModule(fileToUrl(config.root, file));
+      await phase("import", () => server.ssrLoadModule(fileToUrl(config.root, file)));
     } finally {
-      durationBreakdown.importMs += performance.now() - importStart;
-      durationBreakdown.transformMs += getTransformDuration(server, "ssr") - transformStart;
+      if (profile && finish) importDurations = profile(finish());
     }
     const { root, hasOnly } = finishCollection();
-    let results: TestResult[];
-    const testsStart = performance.now();
-    const testsTransformStart = getTransformDuration(server, "ssr");
-    try {
-      results = await runSuiteTree(root, {
+    const results = await phase("tests", async scope => {
+      const tests = await runSuiteTree(root, {
+        trace: scope,
         hasOnly: hasOnly || hasGlobalOnly,
         defaultTimeout: config.testTimeout,
         retry: config.retry,
@@ -110,10 +125,8 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
         onTestEnd: () => setCurrentSnapshotTest(undefined),
       });
       await unhandled.drain();
-    } finally {
-      durationBreakdown.testsMs += performance.now() - testsStart;
-      durationBreakdown.transformMs += getTransformDuration(server, "ssr") - testsTransformStart;
-    }
+      return tests;
+    });
     results.push(...unhandledErrorResults(unhandled.errors));
     const coverageScripts = await stopCoverage();
     result = {
@@ -147,13 +160,9 @@ export async function runTestFile(options: RunTestFileOptions): Promise<FileResu
     restoreGlobals?.();
     finishSnapshotFile();
     cleanupViState();
-    const environmentStart = performance.now();
-    try {
-      await env?.teardown();
-    } finally {
-      durationBreakdown.environmentMs += performance.now() - environmentStart;
-    }
+    await phase("environment", async () => env?.teardown());
   }
+  if (importDurations) result.importDurations = importDurations;
   result.durationMs = performance.now() - start;
   return result;
 }

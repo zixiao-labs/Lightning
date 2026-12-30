@@ -35,7 +35,8 @@ import { createOneShotServer } from "../node/one-shot-server.ts";
 import { fileFailed } from "../reporters/summary.ts";
 import { BrowserTestHub, type BrowserResultMessage } from "./middleware.ts";
 import { createBrowserApiPlugin } from "./plugin.ts";
-import { getTransformDuration, prepareTransformTiming } from "../utils/transform-timing.ts";
+import { getTransformDuration, prepareTransformTiming, profileImports } from "../utils/transform-timing.ts";
+import type { Trace } from "../runtime/trace.ts";
 import {
   loadPlaywrightModule,
   type PlaywrightBrowser,
@@ -46,6 +47,7 @@ import {
 
 export interface BrowserPoolOptions {
   config: ResolvedLightningConfig;
+  trace: Trace;
   files: string[];
   hasGlobalOnly: boolean;
   onFileDone: (file: FileResult) => void | Promise<void>;
@@ -168,6 +170,7 @@ async function createContext(browser: PlaywrightBrowser, instance: Instance, tra
 async function runFileInBrowser(
   ctx: FileRunContext,
   file: string,
+  scope: Trace,
 ): Promise<FileResult> {
   const { config, hub, origin, instance } = ctx;
   const trace = config.browser.trace;
@@ -186,6 +189,8 @@ async function runFileInBrowser(
   let tracing = false;
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
   let result: FileResult | undefined;
+  let profile: ReturnType<typeof profileImports> | undefined;
+  let measurements: [string, number][] = [];
 
   try {
     const relative = path.relative(config.root, file);
@@ -198,8 +203,13 @@ async function runFileInBrowser(
     const snapshotData = readSnapshotData(snapshotPath);
 
     token = randomUUID();
+    const browserSdk = config.experimental.openTelemetry?.browserSdkPath;
     const pendingResult = hub.register(token, {
       testUrl: specUrl(config.root, file),
+      ...(config.experimental.importDurations ? { profileImports: true } : {}),
+      ...(browserSdk ? { telemetry: {
+        sdkUrl: specUrl(config.root, path.resolve(config.root, browserSdk)), carrier: scope.carrier(),
+      } } : {}),
       testTimeout: config.testTimeout,
       retry: config.retry,
       repeats: config.repeats,
@@ -275,6 +285,7 @@ async function runFileInBrowser(
     await installBrowserInput(runPage);
     if (config.coverage.enabled && config.coverage.provider === "v8") await runPage.coverage.startJSCoverage({ resetOnNavigation: false });
     const transformStart = getTransformDuration(ctx.server, "client");
+    if (config.experimental.importDurations) profile = profileImports(ctx.server, "client");
     const navigation = runPage.goto(`${origin}/__lightning__/?token=${encodeURIComponent(token)}`);
     const message: BrowserResultMessage = await Promise.race([
       Promise.all([navigation, pendingResult]).then(([, result]) => result),
@@ -282,6 +293,7 @@ async function runFileInBrowser(
       crashed,
     ]);
     durationBreakdown.transformMs += getTransformDuration(ctx.server, "client") - transformStart;
+    measurements = message.importMeasurements ?? [];
     if (message.durationBreakdown) {
       durationBreakdown.setupMs += message.durationBreakdown.setupMs;
       durationBreakdown.importMs += message.durationBreakdown.importMs;
@@ -333,6 +345,7 @@ async function runFileInBrowser(
   } finally {
     if (watchdogTimer) clearTimeout(watchdogTimer);
     if (token) hub.unregister(token);
+    if (profile && result) result.importDurations = profile(measurements);
     const environmentStart = performance.now();
     try {
       if (tracing && context && result) {
@@ -456,7 +469,11 @@ export async function runFilesInBrowser(options: BrowserPoolOptions): Promise<Fi
         try {
           for (const file of files) {
             if (options.signal?.aborted) break;
-            await record(await runFileInBrowser(ctx, file));
+            await record(await options.trace.file({
+              "test.file": path.relative(config.root, file),
+              "test.project": config.projectName,
+              "test.browser": instance.name,
+            }, scope => runFileInBrowser(ctx, file, scope)));
           }
         } finally {
           await sharedContext?.close().catch(() => undefined);

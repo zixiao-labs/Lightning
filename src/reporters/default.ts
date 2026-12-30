@@ -116,7 +116,7 @@ export function printSummary(summary: RunSummary): void {
 
   const breakdown = summary.durationBreakdown;
   const phases = breakdown
-    ? ` (${formatDurationPhase("transform", breakdown.transformMs)}, ${formatDurationPhase("setup", breakdown.setupMs)}, ${formatDurationPhase("import", breakdown.importMs)}, ${formatDurationPhase("tests", breakdown.testsMs)}, ${formatDurationPhase("environment", breakdown.environmentMs)})`
+    ? ` (${Object.entries(breakdown).map(([key, ms]) => `${key.slice(0, -2)} ${formatDuration(ms)}`).join(", ")})`
     : "";
   const durLine = `${c.dim("  Duration")}  ${formatDuration(summary.durationMs)}${phases}`;
   console.log(`${fileLine}\n${testLine}\n${durLine}\n`);
@@ -126,10 +126,6 @@ export function printSummary(summary: RunSummary): void {
   else console.log(c.bold(c.green("⚡️ all tests passed")) + "\n");
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
-}
-
-function formatDurationPhase(name: string, ms: number): string {
-  return `${name} ${formatDuration(ms)}`;
 }

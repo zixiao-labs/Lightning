@@ -77,10 +77,14 @@
     "test:demo:fail": "pnpm build && node bin/lightning.mjs run --root playground/basic"
   },
   "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0",
     "playwright": ">=1.40.0",
     "playwright-core": ">=1.40.0"
   },
   "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    },
     "playwright": {
       "optional": true
     },
@@ -90,6 +94,9 @@
   },
   "devDependencies": {
     "@gravity-ui/icons": "^2.25.0",
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/sdk-trace-node": "^2.12.2",
+    "@opentelemetry/sdk-trace-web": "^2.12.2",
     "@types/istanbul-lib-coverage": "^2.0.6",
     "@types/istanbul-lib-instrument": "^1.7.8",
     "@types/istanbul-lib-report": "^3.0.3",
