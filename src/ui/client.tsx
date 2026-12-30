@@ -107,7 +107,12 @@ function TestSummary({ summary }: { summary: WatchView["summary"] }) {
   const total = counts.reduce((sum, [, count]) => sum + count, 0);
   return (
     <div className="results">
-      <h2>{total} {total === 1 ? "test" : "tests"}</h2>
+      <div>
+        <h2>{total} {total === 1 ? "test" : "tests"}</h2>
+        {summary.failedFiles > 0 && <span className="outcome status-fail">
+          <Status state="fail" decorative />{summary.failedFiles} {summary.failedFiles === 1 ? "file" : "files"} failed
+        </span>}
+      </div>
       <div className="result-track" aria-hidden="true">
         {counts.map(([state, count]) => count > 0 &&
           <span key={state} className={`status-${state}`} style={{ flex: count }} />)}
@@ -124,13 +129,14 @@ function TestSummary({ summary }: { summary: WatchView["summary"] }) {
 function Failure({ error }: { error: { message: string; stack?: string } }) {
   // Keep the error type and multiline assertion visible, without repeating them in the trace.
   const stack = error.stack ?? "";
-  const message = error.message || stack.split("\n", 1)[0]!;
-  const start = stack.indexOf(message);
-  const end = start < 0 ? 0 : start + message.length;
-  const trace = stack.slice(end).replace(/^\r?\n/, "").trimEnd();
+  const message = error.message || stack.split(/\r?\n/, 1)[0]!;
+  const prefix = stack.match(/^[^:\r\n]+: /)?.[0] ?? "";
+  const header = [prefix + message, message].find((text) =>
+    stack === text || stack.startsWith(`${text}\n`) || stack.startsWith(`${text}\r\n`));
+  const trace = stack.slice(header?.length ?? 0).replace(/^\r?\n/, "").trimEnd();
   return (
     <div className="failure">
-      <pre>{stack.slice(0, end) || message}</pre>
+      <pre>{header ?? message}</pre>
       {trace && <Disclosure title="Stack trace"><pre>{trace}</pre></Disclosure>}
     </div>
   );
